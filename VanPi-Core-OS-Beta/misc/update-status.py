@@ -54,7 +54,7 @@ async function poll(){
   const log=document.getElementById('log'),bottom=log.scrollHeight-log.scrollTop-log.clientHeight<50;
   log.textContent=state.log;if(bottom)log.scrollTop=log.scrollHeight;
   text('connection',state.result==='running'?'Wird alle zwei Sekunden aktualisiert.':
-   state.result==='success'?'Update abgeschlossen. Automatischer Neustart läuft.':'Details stehen im Protokoll.');
+   state.result==='success'?'Neustart läuft. Dashboard-Link wird nach 60 Sekunden freigegeben.':'Details stehen im Protokoll.');
   const link=document.getElementById('dashboard');link.hidden=state.result!=='success';
   const target=new URL(location.href);target.port='1880';target.pathname='/ui';target.search='';target.hash='';
   dashboardTarget=target.href;if(state.result==='success')startDashboardCountdown(state.reboot_at);

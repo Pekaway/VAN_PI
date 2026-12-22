@@ -1335,9 +1335,8 @@ PY
         sudo -n truncate -s 0 "$Progress" || warn "Could not clear progress at $Progress."
     fi
     update_web_status success "Update auf $Version abgeschlossen."
-    echo 'Update completed successfully. The system will reboot in 60 seconds.'
-    sudo -n systemd-run --unit=vanpi-update-reboot --on-active=60s /usr/bin/systemctl reboot ||
-        warn 'Update succeeded, but automatic reboot could not be scheduled. Reboot manually.'
+    echo 'Update completed successfully. Rebooting now; dashboard button unlocks after 60 seconds.'
+    sudo -n systemctl reboot || warn 'Update succeeded, but reboot failed. Reboot manually.'
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

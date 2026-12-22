@@ -1,3 +1,57 @@
+# VAN PI OS 2.1.3 – Changelog
+
+Stand 3. Dezember 2026. Referenzsystem ist ein Raspberry Pi 5.
+
+## Autoterm-Heizung
+
+- Fehlermeldungen der Heizung werden angezeigt. Der Flow sendet bei einer solchen Meldung keinen zusätzlichen Sofort-Stopp. Die Heizung steuert den Fehlerstopp und Nachlauf selbst.
+- Eine optionale Einstellung lässt die Regelung bei fehlenden Antworten weiterlaufen. Sie ist für den Notbetrieb und für Geräte mit Kommunikationsproblemen vorgesehen. Gemeldete Gerätefehler bleiben sichtbar.
+- Verzögerte Status- und Leistungsantworten werden berücksichtigt. Abfragen und Befehle erhalten Zeit für eine Rückmeldung oder Wiederholung.
+- Bei einem Node-RED-Neustart innerhalb desselben Systemstarts erkennt der Flow die laufende Heizsitzung anhand der Linux-Boot-ID und übernimmt sie ohne Stoppbefehl.
+- Autoterm-Fehler können auch in der App und am Touchdisplay quittiert werden. Die Quittierung startet die Heizung nicht selbst.
+- Wenn Boiler Control den Heizstart sperrt, meldet Autoterm die Ursache in der Anzeige.
+
+## Bluetooth und Sensoren
+
+- Ein zentraler BLE-Scan erfasst die Funkpakete von RuuviTag, Mopeka, Victron BLE, GOK Senso4s und Liontron EKOcast und liefert sie per MQTT an Node-RED. Geräte mit aktiver BLE-Verbindung behalten passende Reader.
+- Unter **Bluetooth → Bluetooth-Geräte** lassen sich unterstützte Geräte aus demselben Scan finden, benennen, hinzufügen und entfernen. Geräte mit aktiver BLE-Verbindung sind gekennzeichnet. Die Liste zeigt Signalstärke und letzten Empfang. Bei Victron BLE lässt sich der Schlüssel beim Hinzufügen oder später hinterlegen.
+- RuuviTags und Mopeka werden direkt in Node-RED ausgewertet. Die App kann mehr als drei RuuviTags anzeigen. Am Display stehen drei Plätze zur Verfügung. Mopeka zeigt zuerst Millimeter und mit ausgewähltem Flaschentyp zusätzlich den Prozentwert. Letzte Messwerte und ihr Empfangszeitpunkt bleiben bei Offline-Status sichtbar.
+- Mehrere JBD- bzw. Supervolt/Flybat-Batterien werden unterstützt. Die Übersicht zeigt aggregierte Werte und die Einzelansicht zeigt jede Batterie separat. Bei verzögerter erster Antwort wartet der Reader auf weitere Rückmeldungen, bevor er den Versuch beendet.
+- Pekaway-MPPT- und JBD-/Supervolt-Reader bauen ihre BLE-Verbindungen nacheinander auf. Jeder Reader wartet nach dem gezielten Disconnect fünf Sekunden. Anschließende Messabfragen laufen unabhängig.
+- Liontron EKOcast hat einen eigenen Decoder für die BLE-Funkpakete. Dafür ist keine aktive Verbindung erforderlich. Die Anzeige unter dem Hersteller Liontron ist vorbereitet. Der Test mit einer echten Liontron-Batterie steht aus.
+- Für viele gleichzeitig aktive BLE-Verbindungen wird ein separater BLE-Stick empfohlen. Wenn WLAN nicht gebraucht wird, kann es zur Entlastung des integrierten Funkmoduls ausgeschaltet werden.
+
+## Solar und Energie
+
+- Mehrere Pekaway-MPPTs werden parallel unterstützt. Die Info-Seite fasst Leistung, Batterieströme und Tageserträge zusammen. Die Einzelansicht zeigt Messwerte, Ladephase und letzten Empfang pro Regler.
+- Victron BLE und VE.Direct liefern normalisierte MQTT-Daten für Solarregler, Shunts, Ladegeräte, Ladebooster und Wechselrichter. Geräte werden über ihre Seriennummer zusammengeführt, sofern diese verfügbar ist. Die Solarübersicht kann mehrere Hersteller zusammenrechnen.
+- Victron-Ladegeräte lassen sich der Aufbau- oder Starterbatterie zuordnen. Das Touchdisplay zeigt die AC-Ladeleistung der Aufbaubatterie an.
+- Die Solarüberschussregelung berücksichtigt Solarregler aller Hersteller. Mit einer PV-Spannungsschwelle von `0 V` verwendet sie die Ladephase, etwa bei Victron BLE ohne PV-Spannung. Ein- und Ausschaltwert für den Ladezustand lassen sich getrennt einstellen. Nach drei Minuten ohne aktuelle Daten schaltet die Regelung den Ausgang aus.
+- Die Power Unit wird über Bluetooth hinzugefügt und standardmäßig automatisch verbunden. Ihr Dashboard zeigt Status, Einstellungen und Leistungsverläufe. Bei aktiver Power Unit hat deren Batteriestatus Vorrang. Für Victron-BLE-Wechselrichter lässt sich ein bestehendes Relais als Schaltkontakt zuordnen.
+
+## Pekaway-Shunt
+
+- Der Pekaway-WLAN-Shunt (500 A) hat eine eigene Einstellung und liefert seine Daten per MQTT. Bei passenden Messwerten aktiviert sich die Einbindung automatisch. Manuelles Ausschalten bleibt auch bei neuen Paketen wirksam.
+- Der alte Pekaway-BLE-Shunt (200 A) behält seinen separaten Reader und seine eigene Einstellung.
+
+## System und Hardware
+
+- Nach einem Systemneustart werden die gespeicherten Dimmerwerte wiederhergestellt.
+- Die ADC-Auswertung für Core Pro und NTC-10-kΩ-Sensoren verwendet angepasste Stützwerte.
+- Für Pi 4 und Pi 5 ist WLAN-Firmware `7.45.265` festgelegt. Im Normalbetrieb gilt `0x190`. Node-RED aktiviert `0x1f0` beim Aufbau interner BLE-Verbindungen kurzzeitig. Ein Systemdienst stellt den Grundwert auch ohne Abschlussmeldung innerhalb von zwei Minuten wieder her.
+  - Beim Betrieb mit einem USB-BLE-Stick bleibt es bei `0x190`. Die Erkennung richtet sich nach dem Anschluss des tatsächlich verwendeten Controllers.
+
+## Display und App
+
+- Im Debug-Bereich lässt sich das Display-Update über einen Button auslösen. Das Nextion-Release **2.1.1, Build 3** enthält die normalen und um 180° gedrehten TFT-Dateien sowie die Anzeige der AC-Ladephase auf der Energy-Seite.
+- Die Energy-Anzeige umfasst auch Ladebooster und Wechselrichter.
+- Die App-Übergabe beschreibt Gerätelisten, letzte Empfangszeitpunkte und Messwerte. Die Anzeige von Mopeka und zusätzlichen Victron-Gerätedaten in der App ist als API-Anpassung dokumentiert.
+
+## Update und neues Image
+
+- Bestehende Gerätezuordnungen und Einstellungen werden beim Update in die neue Struktur übernommen. Die benötigten Python-Dateien, Flow-Quellen und Display-Dateien sind in der [Update-Übergabe](BLE_publish_Manager/README.md#übergabe-für-das-update-skript-und-den-pi-5) aufgeführt.
+- Für neue Images werden MQTT-Laufzeitdaten, System- und Dienstlogs sowie gespeicherte Testdaten und Testeinstellungen vor dem Packen bereinigt.
+
 #Update 2.1.1 beta (Oct 2026)
 - reworked Autoterm 2D/4D
     - improved heater control in temperature mode

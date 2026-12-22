@@ -6,9 +6,9 @@
 set -Eeuo pipefail
 umask 022
 
-Version='b2.1.1'
+Version='b2.1.3'
 NSPanelVersion='0.0.1'
-TouchdisplayVersion='2.1.0'
+TouchdisplayVersion='2.1.1'
 Server='https://raw.githubusercontent.com/Pekaway/VAN_PI/main/VanPi-Core-OS-Beta/'
 LfsServerFiles='https://media.githubusercontent.com/media/Pekaway/VAN_PI/main/VanPi-Core-OS-Beta/'
 PekawayDir="$HOME/pekaway"
@@ -18,7 +18,7 @@ MIN_KERNEL_VERSION='6.1'
 MIN_PYTHON_VERSION='3.11'
 MIN_LOG_FREE_KIB=16384
 currentStep=0
-steps=13
+steps=14
 AutoUpdate=false
 NodeRedWasActive=false
 NodeRedStopped=false
@@ -26,13 +26,20 @@ UpdateComplete=false
 StageDir=''
 BackupDir=''
 LOG_FILE=''
+NginxTimerWasActive=''
+WifiAlternativeMode=''
+WifiAlternativeValue=''
+declare -a WifiAlternativesAdded=()
 declare -a ChangedTargets=()
 declare -a PackageFailures=()
 declare -A BackedUp=()
 PythonFiles=(
     data/ads_py/simplelevel.py data/ads_py/web2.py data/ds18b20_py/ds18b20.py
-    data/ble_py/bleMppt.py data/ble_py/bleRuuvi.py data/ble_py/bleShunt.py
+    data/ble_py/bleBms.py data/ble_py/bleJBD.py data/ble_py/bleMppt.py
+    data/ble_py/bleRuuvi.py data/ble_py/bleShunt.py data/ble_py/SetEsp32shunt.py
+    data/ble_py/ble_publish.py data/ble_py/ble_connection_priority.py
     data/ble_py/pu_ble_mqtt.py data/ble_py/jbd_bms_reader2.py
+    data/gpio/gpio27.py data/gpio/gpio27off.py
     data/mpu_py/mpuAngle.py data/bmi270_project/bmiAngle.py)
 
 die() { echo "Error: $*" >&2; exit 1; }
@@ -196,13 +203,25 @@ install_managed() {
 }
 
 finish() {
-    local status=$? target index
+    local status=$? target index firmware registered
     trap - EXIT ERR INT TERM
     set +e
     if (( status != 0 )) && [[ $UpdateComplete != true ]]; then
         echo "Update failed. Restoring managed files from $BackupDir."
         if [[ $NodeRedStopped == true ]]; then
             sudo -n systemctl stop nodered.service || warn 'Could not stop Node-RED before restoring files.'
+        fi
+        if [[ $NginxTimerWasActive == false ]]; then
+            sudo -n systemctl stop vanpi-nginx-logrotate.timer || true
+        fi
+        if (( ${#WifiAlternativesAdded[@]} > 0 )); then
+            registered=$(update-alternatives --list cyfmac43455-sdio.bin 2>/dev/null || true)
+            for firmware in "${WifiAlternativesAdded[@]}"; do
+                if grep -Fxq -- "$firmware" <<< "$registered"; then
+                    sudo -n update-alternatives --remove cyfmac43455-sdio.bin "$firmware" ||
+                        warn 'Could not remove the added Wi-Fi firmware alternative.'
+                fi
+            done
         fi
         # APT/pip/npm changes are not transactional; keep their full output in the log.
         for ((index=${#ChangedTargets[@]}-1; index>=0; index--)); do
@@ -218,6 +237,11 @@ finish() {
                 sudo -n rm -f -- "$target" || warn "Cleanup failed: $target"
             fi
         done
+        if [[ $WifiAlternativeMode == auto ]]; then
+            sudo -n update-alternatives --auto cyfmac43455-sdio.bin || warn 'Could not restore Wi-Fi firmware selection.'
+        elif [[ $WifiAlternativeMode == manual && -n $WifiAlternativeValue && $WifiAlternativeValue != none ]]; then
+            sudo -n update-alternatives --set cyfmac43455-sdio.bin "$WifiAlternativeValue" || warn 'Could not restore Wi-Fi firmware selection.'
+        fi
         sudo -n systemctl daemon-reload
         if [[ $NodeRedStopped == true && $NodeRedWasActive == true ]]; then
             sudo -n systemctl start nodered.service || warn 'Could not restart the previous Node-RED installation.'
@@ -255,6 +279,7 @@ download_file() {
 validate_downloads() {
     python3 - "$StageDir" "$TouchdisplayVersion" <<'PY'
 import ast
+import hashlib
 import json
 import pathlib
 import sqlite3
@@ -280,6 +305,16 @@ for name in (f'touchdisplay/PekawayTouch{sys.argv[2]}.tft',
              'data/userdata/NSPanel/VanPI_NSPANEL.tft'):
     if (root / name).stat().st_size < 1024:
         raise SystemExit(f'Firmware download is suspiciously small: {name}')
+for filename, expected in {
+    'PekawayTouch2.1.1.tft': '6ea1c103ef6e0826f51354d9d0657799504f96e571c66d48b51d3ddb2ee3f767',
+    'PekawayTouch2.1.1_180.tft': 'e56472557f1f4744d7137a3d90b67dcf4931834bd5324edfc546b0465ea11736',
+}.items():
+    with (root / 'touchdisplay' / filename).open('rb') as handle:
+        if hashlib.file_digest(handle, 'sha256').hexdigest() != expected:
+            raise SystemExit(f'Unexpected display firmware content: {filename}')
+with (root / 'misc/cyfmac43455-sdio-vanpi-7.45.265.bin').open('rb') as handle:
+    if hashlib.file_digest(handle, 'sha256').hexdigest() != 'd608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3':
+        raise SystemExit('Unexpected BCM43455 firmware content')
 for name in ('data/bmi270_project/bmi270_demo', 'data/ci2mqtt/ci_mqtt_bridge'):
     with (root / name).open('rb') as handle:
         if handle.read(4) != b'\x7fELF':
@@ -312,7 +347,10 @@ old, new = load(sys.argv[1]), load(sys.argv[2])
 old_by_id = {n['id']: n for n in old}
 new_by_id = {n['id']: n for n in new}
 core_ids = set(new_by_id)
-tabs = {n['id'] for n in old if n.get('type') == 'tab' and re.search(r'user\s*flow', n.get('label', ''), re.I)}
+image_preparation_tab = 'd1a4ceb114f5619d'
+tabs = {n['id'] for n in old if n.get('type') == 'tab' and
+        n['id'] != image_preparation_tab and
+        (n['id'] not in core_ids or re.search(r'user\s*flow', n.get('label', ''), re.I))}
 selected = {n['id'] for n in old if n['id'] in tabs or n.get('z') in tabs}
 connection_types = {'mqtt-broker', 'tls-config', 'serial-port', 'zigbee2mqtt-server'}
 
@@ -457,7 +495,7 @@ install_system_packages() {
     fi
     local -a required=(python3-pip python3-apt python3-gi python3-gi-cairo python3-cairo
         python3-smbus python3-dbus python3-dev python-is-python3 bluez can-utils
-        i2c-tools iw jq nginx mosquitto mosquitto-clients)
+        i2c-tools iw ethtool jq logrotate nginx mosquitto mosquitto-clients)
     if ! python3 -c 'import RPi.GPIO' >/dev/null 2>&1; then
         if grep -aq 'Raspberry Pi 5' /proc/device-tree/model; then
             required+=(python3-rpi-lgpio)
@@ -537,7 +575,7 @@ try:
     print(f'Paho MQTT runtime OK; version {version} from {mqtt.__file__}')
 except Exception as exc:
     errors.append(('paho-mqtt>=2,<3', exc))
-for name in ('bleak', 'ruuvitag_sensor.ruuvi', 'smbus2', 'pexpect', 'gi', 'cairo', 'bottle'):
+for name in ('bleak', 'dbus_fast', 'ruuvitag_sensor.ruuvi', 'smbus2', 'pexpect', 'gi', 'cairo', 'bottle'):
     try:
         module = importlib.import_module(name)
         if name == 'ruuvitag_sensor.ruuvi' and not hasattr(module.RuuviTagSensor, 'get_data_async'):
@@ -709,12 +747,36 @@ UNIT
     echo 'log2ram size changes take effect at the next reboot.'
 }
 
+jbd_module_compatible() {
+    [[ -f $1 ]] || return 1
+    python3 - "$1" <<'PY'
+import ast
+import pathlib
+import sys
+
+try:
+    tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+except (OSError, SyntaxError, UnicodeError):
+    raise SystemExit(1)
+constants = {target.id for stmt in tree.body if isinstance(stmt, ast.Assign)
+             for target in stmt.targets if isinstance(target, ast.Name)}
+reader = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Reader'), None)
+decode = next((node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'decode'), None)
+methods = {node.name for node in reader.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))} if reader else set()
+raise SystemExit(0 if {'RX', 'TX'} <= constants and decode and {'query', 'notification'} <= methods else 1)
+PY
+}
+
 install_payload() {
     local relative destination mode old
     for relative in "${PythonFiles[@]}" data/bmi270_project/bmi270_demo data/ci2mqtt/ci_mqtt_bridge; do
         destination="$PekawayDir/${relative#data/}"
         mode=0644
         [[ $relative != *.py ]] && mode=0755
+        if [[ $relative == data/ble_py/bleJBD.py ]] && jbd_module_compatible "$destination"; then
+            echo 'Preserving compatible existing bleJBD.py.'
+            continue
+        fi
         install_managed "$StageDir/$relative" "$destination" "$mode"
     done
     # Configuration and state defaults are created only when missing.
@@ -726,6 +788,15 @@ install_payload() {
     destination=/etc/nginx/sites-enabled/pekaway1
     backup_target "$destination"
     sudo -n ln -sfn /etc/nginx/sites-available/pekaway1 "$destination"
+    local nginx_path
+    for nginx_path in /etc/nginx/conf.d/vanpi-websocket.conf /etc/logrotate.d/nginx \
+        /etc/systemd/system/vanpi-nginx-logrotate.service /etc/systemd/system/vanpi-nginx-logrotate.timer \
+        /etc/systemd/system/timers.target.wants/vanpi-nginx-logrotate.timer; do
+        backup_target "$nginx_path"
+    done
+    NginxTimerWasActive=false
+    if sudo -n systemctl is-active --quiet vanpi-nginx-logrotate.timer; then NginxTimerWasActive=true; fi
+    sudo -n /usr/bin/python3 "$StageDir/nginx/configure-vanpi-nginx.py"
 
     local normal="PekawayTouch${TouchdisplayVersion}.tft" rotated="PekawayTouch${TouchdisplayVersion}_180.tft"
     local required_kb available_kb
@@ -745,6 +816,39 @@ install_payload() {
     install_managed "$StageDir/data/userdata/NSPanel/VanPI_NSPANEL.tft" "$PekawayDir/userdata/NSPanel/VanPI_NSPANEL${NSPanelVersion}.tft"
     install_managed "$StageDir/data/userdata/NSPanel/autoexec.be" "$PekawayDir/autoexec.be"
     install_managed "$StageDir/data/userdata/NSPanel/autoexec.be" "$PekawayDir/userdata/NSPanel/autoexec.be"
+}
+
+install_wifi_bt_coexistence() {
+    local board alternative firmware
+    [[ -r /proc/device-tree/compatible ]] || return 0
+    board=$(tr '\000' '\n' < /proc/device-tree/compatible | sed -n '1p')
+    case "$board" in raspberrypi,4-model-b|raspberrypi,5-model-b) ;; *) return 0 ;; esac
+
+    alternative=$(LC_ALL=C update-alternatives --query cyfmac43455-sdio.bin 2>/dev/null || true)
+    WifiAlternativeMode=$(sed -n 's/^Status: //p' <<< "$alternative")
+    WifiAlternativeValue=$(sed -n 's/^Value: //p' <<< "$alternative")
+    for firmware in /lib/firmware/cypress/cyfmac43455-sdio-{standard,vanpi-7.45.265}.bin; do
+        if ! grep -Fxq "Alternative: $firmware" <<< "$alternative"; then
+            WifiAlternativesAdded+=("$firmware")
+        fi
+    done
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio-vanpi-7.45.265.bin
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio-vanpi-7.45.265.LICENSE
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio.bin
+    backup_target "/lib/firmware/brcm/brcmfmac43455-sdio.$board.bin"
+    backup_target /usr/local/sbin/vanpi-wifi-bt-coexistence
+    backup_target /etc/systemd/system/vanpi-ble-priority.service
+    backup_target /etc/NetworkManager/dispatcher.d/70-vanpi-wifi-bt-coexistence
+    sudo -n /bin/sh "$StageDir/misc/update-wifi-bt-coexistence.sh"
+}
+
+install_ble_migration() {
+    local source target mode
+    while IFS= read -r -d '' source && IFS= read -r -d '' target; do
+        mode=0600
+        if [[ -f $target ]]; then mode=$(stat -c '%a' -- "$target"); fi
+        install_managed "$source" "$target" "$mode"
+    done < "$StageDir/ble-migration"
 }
 
 launch_dashboard_worker() {
@@ -871,16 +975,22 @@ main() {
     for relative in packages.txt piplist.txt "${PythonFiles[@]}" \
         data/bmi270_project/bmi270_demo data/ci2mqtt/ci_mqtt_bridge data/ci2mqtt/.env \
         data/userdata/NSPanel/autoexec.be misc/boot_config.txt misc/98-pekaway-tty.rules \
-        misc/pythonsqlite.db nginx/pekaway1; do
+        misc/pythonsqlite.db misc/migrate-ble-settings.js misc/update-wifi-bt-coexistence.sh \
+        misc/cyfmac43455-sdio-vanpi-7.45.265.LICENSE \
+        misc/vanpi-ble-priority.service misc/wifi-bt-coexistence.py nginx/pekaway1 \
+        nginx/configure-vanpi-nginx.py; do
         download_file "$relative"
     done
     for relative in node-red/package.json node-red/flows_pekaway.json \
         data/userdata/NSPanel/VanPI_NSPANEL.tft \
+        misc/cyfmac43455-sdio-vanpi-7.45.265.bin \
         "touchdisplay/PekawayTouch${TouchdisplayVersion}.tft" \
         "touchdisplay/PekawayTouch${TouchdisplayVersion}_180.tft"; do
         download_file "$relative" lfs
     done
     validate_downloads
+    node --check "$StageDir/misc/migrate-ble-settings.js"
+    /bin/sh -n "$StageDir/misc/update-wifi-bt-coexistence.sh"
 
     show_progress 'checking Node-RED settings and package changes'
     prepare_settings "$NodeRedDir/settings.js" "$StageDir/settings.js"
@@ -904,7 +1014,13 @@ PY
     merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" "$StageDir/flows_pekaway.json"
 
     show_progress 'backing up and stopping Node-RED'
+    local running_pid runtime_registry=''
     if sudo -n systemctl is-active --quiet nodered.service; then NodeRedWasActive=true; fi
+    running_pid=$(systemctl show -p MainPID --value nodered.service)
+    if [[ $running_pid =~ ^[1-9][0-9]*$ && -r /proc/$running_pid/environ ]]; then
+        runtime_registry=$(tr '\000' '\n' < "/proc/$running_pid/environ" |
+            sed -n 's/^BLE_DEVICE_REGISTRY=//p') || die 'Could not read the Node-RED BLE registry setting.'
+    fi
     backup_target "$NodeRedDir/settings.js"
     backup_target "$NodeRedDir/package.json"
     backup_target "$NodeRedDir/package-lock.json"
@@ -913,12 +1029,17 @@ PY
     sudo -n systemctl stop nodered.service
     backup_target "$NodeRedDir/flows_pekaway.json"
     merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" "$StageDir/flows_pekaway.json"
+    show_progress 'preparing existing BLE devices and settings for migration'
+    node "$StageDir/misc/migrate-ble-settings.js" "$PekawayDir" "$NodeRedDir" "$StageDir" "$runtime_registry"
 
     show_progress 'installing system packages'
     install_system_packages
+    install_wifi_bt_coexistence
 
     show_progress 'installing Python packages and verifying MQTT v2'
     install_python_packages
+    python3 -c 'import bleak, dbus_fast, paho.mqtt.client as mqtt; mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)' ||
+        die 'Required BLE Python dependencies are unavailable.'
 
     show_progress 'installing Node-RED modules'
     install_node_red_modules
@@ -933,6 +1054,7 @@ PY
     configure_logs_and_wifi
 
     show_progress 'installing validated Node-RED settings and merged flows'
+    install_ble_migration
     install_managed "$StageDir/settings.js" "$NodeRedDir/settings.js"
     install_managed "$StageDir/flows_pekaway.json" "$NodeRedDir/flows_pekaway.json"
 

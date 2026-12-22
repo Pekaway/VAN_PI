@@ -8,8 +8,9 @@
 import sys
 import json
 import asyncio
-import bleak
+from contextlib import AsyncExitStack
 from bleak import BleakClient
+from ble_connection_priority import ble_connection_slot
 
 # UUIDs for the characteristics
 INA_AMPS_UUID = "d2e8ede8-9b31-4478-9fd6-75845cb68b1d"
@@ -47,15 +48,19 @@ async def request_ina_data(client):
         return None
 
 async def establish_connection(mac_address):
+    stop = asyncio.Event()
     while True:
         try:
-            async with BleakClient(mac_address) as client:
-                print("Connecting to the Pekaway Shunt...")
-                while True:
-                    data = await request_ina_data(client)
-                    if data is None:
-                        break
+            async with AsyncExitStack() as session:
+                async with ble_connection_slot(mac_address, stop) as adapter:
+                    client = await session.enter_async_context(
+                        BleakClient(mac_address, bluez={"adapter": adapter} if adapter else {})
+                    )
+                    print("Connecting to the Pekaway Shunt...")
+                    data = await asyncio.wait_for(request_ina_data(client), 12)
+                while data is not None:
                     await asyncio.sleep(2)  # Default interval in seconds
+                    data = await request_ina_data(client)
         except Exception as e:
             print("Error:", e)
             await asyncio.sleep(5)  # Retry after 5 seconds

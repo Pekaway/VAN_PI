@@ -8,31 +8,61 @@
 import argparse
 import asyncio
 import contextlib
+import ctypes
+import fcntl
 import json
 import logging
+import math
+import os
 import re
 import signal
-import subprocess
 import sys
 import uuid
 from time import monotonic
 
 from bleak import BleakClient
+from bleak.backends.device import BLEDevice
+from dbus_fast import BusType, Message, MessageType
+from dbus_fast.aio import MessageBus
+from ble_connection_priority import ble_connection_slot
 
-BLE_HARD_RESET_THRESHOLD = 3
-BLE_HARD_RESET_WAIT = 5.0
+BLE_DISCONNECT_WAIT = 5.0
+STATUS_TIMEOUT = 30.0
+MAC_PATTERN = re.compile(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}')
 MPPT_STATUS_POLL_INTERVAL = 16.0
 MPPT_HISTORY_CACHE_SECONDS = 300.0
 
 
-def _scrub_error_word(text):
-    return re.sub(r"\berror\b", "issue", text, flags=re.IGNORECASE)
+async def cached_bluez_device(mac, adapter=None):
+    bus = MessageBus(bus_type=BusType.SYSTEM)
+    try:
+        await asyncio.wait_for(bus.connect(), 2.0)
+        reply = await asyncio.wait_for(bus.call(Message(
+            destination="org.bluez", path="/",
+            interface="org.freedesktop.DBus.ObjectManager", member="GetManagedObjects",
+        )), 2.0)
+        if reply.message_type == MessageType.METHOD_RETURN:
+            for path, interfaces in reply.body[0].items():
+                if adapter and not path.startswith(f"/org/bluez/{adapter}/"):
+                    continue
+                props = interfaces.get("org.bluez.Device1", {})
+                address = props.get("Address")
+                if address and address.value.upper() == mac:
+                    name = props.get("Name")
+                    return BLEDevice(mac, name.value if name else None, {"path": path, "props": props})
+    except (OSError, TimeoutError):
+        pass
+    finally:
+        if bus.connected:
+            bus.disconnect()
+    return mac
 
 
 class PekawayBleMppt:
     def __init__(self, logger=None, request_timeout=10.0, notification_min_length=91, debug_mppt=False):
         self.logger = logger or logging.getLogger(__name__)
         self.client = None
+        self.link_lost = asyncio.Event()
         self.request_timeout = request_timeout
         self.notification_min_length = notification_min_length
         self.debug_mppt = debug_mppt
@@ -67,7 +97,7 @@ class PekawayBleMppt:
     def is_connected(self):
         return bool(self.client and self.client.is_connected)
 
-    async def connect(self, mac_address):
+    async def connect(self, mac_address, adapter=None):
         if self.is_connected:
             return
 
@@ -75,8 +105,11 @@ class PekawayBleMppt:
         session_id = self._session_id
         self.logger.info("Connecting to the Pekaway MPPT device at %s session=%s", mac_address, session_id)
         self._disconnecting = False
+        self.link_lost.clear()
+        device = await cached_bluez_device(mac_address, adapter)
         self.client = BleakClient(
-            mac_address,
+            device,
+            bluez={"adapter": adapter} if adapter else {},
             disconnected_callback=lambda client, sid=session_id: self._on_disconnected(client, sid),
         )
 
@@ -142,42 +175,20 @@ class PekawayBleMppt:
         finally:
             self._disconnecting = False
 
-    async def hard_reset_bluetooth(self, mac_address):
-        self.logger.warning(
-            "disconnect streak exceeded threshold=%s, running bluetoothctl disconnect for %s",
-            BLE_HARD_RESET_THRESHOLD,
-            mac_address,
-        )
-
+    async def disconnect_address(self, mac_address):
         try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                ["bluetoothctl", "disconnect", mac_address],
-                capture_output=True,
-                text=True,
-                check=False,
+            proc = await asyncio.create_subprocess_exec(
+                "bluetoothctl", "disconnect", mac_address,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
-            detail = _scrub_error_word(stderr or stdout or f"returncode={proc.returncode}")
-            if proc.returncode == 0:
-                self.logger.warning(
-                    "bluetoothctl disconnect sent mac=%s stdout=%s",
-                    mac_address,
-                    stdout or "<empty>",
-                )
-            else:
-                self.logger.warning(
-                    "bluetoothctl disconnect failed mac=%s rc=%s detail=%s",
-                    mac_address,
-                    proc.returncode,
-                    detail,
-                )
-        except Exception:
-            self.logger.exception("bluetoothctl disconnect failure mac=%s", mac_address)
-
-        self.logger.warning("waiting %ss after bluetoothctl disconnect", BLE_HARD_RESET_WAIT)
-        await asyncio.sleep(BLE_HARD_RESET_WAIT)
+            try:
+                await asyncio.wait_for(proc.wait(), 4.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        except OSError:
+            self.logger.warning("bluetoothctl disconnect unavailable for %s", mac_address)
+        await asyncio.sleep(BLE_DISCONNECT_WAIT)
 
     async def get_status(self, stop_event=None, include_history=True):
         if not self.is_connected:
@@ -259,6 +270,10 @@ class PekawayBleMppt:
                 self.logger.info("Detected MPPT protocol mode=%s session=%s", mode, self._session_id)
                 return mode, status
 
+        status = await self._get_status_legacy_single_frame(stop_event=stop_event)
+        if status is not None:
+            self._protocol_mode = "legacy"
+            return "legacy", status
         return None, None
 
     async def get_history(self, stop_event=None, running_days=None):
@@ -378,10 +393,7 @@ class PekawayBleMppt:
         if probe:
             return None
 
-        raw_status = await self._get_status_legacy_single_frame(stop_event=stop_event)
-        if raw_status is None:
-            return None
-        return self._parse_legacy_status(raw_status)
+        return await self._get_status_legacy_single_frame(stop_event=stop_event)
 
     async def _get_status_legacy_single_frame(self, stop_event=None):
         if self._future and not self._future.done():
@@ -717,7 +729,7 @@ class PekawayBleMppt:
                                 poll_reads_during_wait,
                                 timeout,
                             )
-                        self._modbus_capture = bytearray()
+                        self._modbus_capture = {}
                         query = self._build_modbus_read_frame(
                             slave_id=slave_id,
                             function_code=function_code,
@@ -741,21 +753,22 @@ class PekawayBleMppt:
                             if stop_task is not None and stop_task.done():
                                 raise asyncio.CancelledError()
 
-                            if poll_reads_during_wait:
-                                await self._read_mppt_characteristics_once()
-                            else:
-                                await asyncio.sleep(0.08)
-                            frame = self._extract_read_response_frame_from_stream(
-                                self._modbus_capture,
-                                function_code=function_code,
-                                expected_byte_count=expected_byte_count,
-                            )
-                            if frame is None:
-                                frame = self._extract_read_response_frame(
-                                    self._frames.values(),
-                                    function_code=function_code,
-                                    expected_byte_count=expected_byte_count,
-                                )
+                            if self.link_lost.is_set():
+                                raise ConnectionError("BLE device disconnected")
+                            frame = next((
+                                candidate for stream in self._modbus_capture.values()
+                                if (candidate := self._extract_read_response_frame(
+                                    stream, slave_id, function_code, expected_byte_count
+                                )) is not None
+                            ), None)
+                            if frame is None and poll_reads_during_wait:
+                                replies = await self._read_mppt_characteristics_once()
+                                frame = next((
+                                    candidate for response in replies
+                                    if (candidate := self._extract_read_response_frame(
+                                        response, slave_id, function_code, expected_byte_count
+                                    )) is not None
+                                ), None)
                             if frame is not None:
                                 self._query_writer_short = writer_short
                                 if self.debug_mppt:
@@ -790,6 +803,7 @@ class PekawayBleMppt:
                     await stop_task
 
     async def _read_mppt_characteristics_once(self):
+        replies = []
         for short in ("ff01", "ff02", "ff03", "ff04"):
             characteristic = self._characteristics_by_short.get(short)
             if characteristic is None:
@@ -802,19 +816,26 @@ class PekawayBleMppt:
                 continue
             if data:
                 self._record_frame(short, data)
+                replies.append(data)
+        return replies
 
     def _data_handler_cb(self, characteristic, value):
         short = self._short_uuid(characteristic.uuid)
         self._record_frame(short, value)
-        if self._modbus_capture is not None:
-            self._modbus_capture.extend(value)
+        if self._modbus_capture is not None and short in self._notify_shorts:
+            stream = self._modbus_capture.setdefault(short, bytearray())
+            stream.extend(value)
+            if len(stream) > 1024:
+                del stream[:-512]
 
-        if short == "ff01":
+        future = self._future
+        if short == "ff01" and future and not future.done():
             self._buffer.extend(value)
-            future = self._future
-            if future and not future.done() and len(self._buffer) >= self.notification_min_length:
-                future.set_result(bytes(self._buffer))
-                self._buffer.clear()
+            if len(self._buffer) >= self.notification_min_length:
+                frame = self._extract_read_response_frame(self._buffer, 0xFE, 0x04, 0x2B * 2)
+                if frame:
+                    future.set_result(frame)
+                    self._buffer.clear()
 
     def _resolve_disconnect(self, future, exc):
         if future and not future.done():
@@ -829,6 +850,7 @@ class PekawayBleMppt:
             return
 
         self.logger.warning("BLE device disconnected unexpectedly")
+        self.link_lost.set()
         future = self._future
         if future and not future.done():
             exc = ConnectionError("BLE device disconnected")
@@ -1078,33 +1100,27 @@ class PekawayBleMppt:
         crc = self._crc16_modbus(pdu)
         return bytes([*pdu, crc & 0xFF, (crc >> 8) & 0xFF])
 
-    def _extract_read_response_frame(self, frames, function_code, expected_byte_count):
-        for frame in frames:
-            if len(frame) >= 3 and frame[1] == function_code and frame[2] == expected_byte_count:
-                if len(frame) >= 3 + expected_byte_count:
-                    return bytes(frame[: 3 + expected_byte_count])
-            if len(frame) >= 2 and frame[0] == function_code and frame[1] == expected_byte_count:
-                if len(frame) >= 2 + expected_byte_count:
-                    return bytes([0x01, *frame[: 2 + expected_byte_count]])
-        return None
-
-    def _extract_read_response_frame_from_stream(self, stream, function_code, expected_byte_count):
-        if not stream:
-            return None
-
+    def _extract_read_response_frame(self, stream, slave_id, function_code, expected_byte_count):
+        # Pekaway devices can respond as unit 1 to the vendor's 0xFE query.
+        slaves = (slave_id, 0x01) if slave_id == 0xFE else (slave_id,)
         data = bytes(stream)
-        if len(data) < 3:
-            return None
-
-        for idx in range(0, len(data) - 2):
-            if data[idx + 1] == function_code and data[idx + 2] == expected_byte_count:
-                end = idx + 3 + expected_byte_count
-                if len(data) >= end:
-                    return data[idx:end]
-            if data[idx] == function_code and data[idx + 1] == expected_byte_count:
-                end = idx + 2 + expected_byte_count
-                if len(data) >= end:
-                    return bytes([0x01, *data[idx:end]])
+        frame_len = 3 + expected_byte_count + 2
+        header = bytes((function_code, expected_byte_count))
+        for offset in range(len(data) - frame_len + 1):
+            if data[offset] not in slaves or data[offset + 1:offset + 3] != header:
+                continue
+            frame = data[offset:offset + frame_len]
+            if self._crc16_modbus(frame[:-2]) == int.from_bytes(frame[-2:], "little"):
+                return frame[:-2]
+        # Some transports omit the address byte but preserve the original CRC.
+        for offset in range(len(data) - frame_len + 2):
+            if data[offset:offset + 2] != header or (offset and data[offset - 1] not in slaves):
+                continue
+            body = data[offset:offset + frame_len - 1]
+            for address in slaves:
+                frame = bytes((address,)) + body
+                if self._crc16_modbus(frame[:-2]) == int.from_bytes(frame[-2:], "little"):
+                    return frame[:-2]
         return None
 
     def _extract_words_from_frame(self, frame):
@@ -1255,66 +1271,127 @@ def _install_stop_handlers(stop_event):
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
 
-async def main(mac_address, include_history=True, debug_mppt=False):
-    logging.basicConfig(
-        level=logging.DEBUG if debug_mppt else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+def _stop_with_parent(stop_event):
+    parent_pid = os.getppid()
+    libc = ctypes.CDLL(None, use_errno=True)
+    set_parent_death_signal = 1  # Linux PR_SET_PDEATHSIG
+    signal_value = ctypes.c_ulong(signal.SIGTERM)
+    zero = ctypes.c_ulong(0)
+    if libc.prctl(set_parent_death_signal, signal_value, zero, zero, zero) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    if parent_pid == 1 or os.getppid() != parent_pid:
+        stop_event.set()
+
+
+def lock_controller(mac):
+    filename = "/run/lock/pekaway-mppt-" + mac.replace(":", "") + ".lock"
+    fd = os.open(filename, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise
+    # Keep the inode in place. The kernel releases the lock when the reader exits.
+    return fd
+
+
+def emit(mac, event, **fields):
+    print(json.dumps({"event": event, "mac": mac, **fields}, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def valid_measurement(packet, model):
+    pv = packet.get("pv", {})
+    batt = packet.get("batt", {})
+    fallback = {"pvPowerW": pv.get("W"), "pvVoltageV": pv.get("V"),
+                "batteryVoltageV": batt.get("V"), "batteryCurrentA": batt.get("A")}
+    # Allow headroom for transient readings around the 12/24 V ratings and
+    # for hardware revisions with a different permitted PV input voltage.
+    limits = {"pvPowerW": 700 if model == "S20" else 1600, "pvVoltageV": 85,
+              "batteryVoltageV": 36, "batteryCurrentA": 27 if model == "S20" else 52}
+    for field, limit in limits.items():
+        value = packet.get(field)
+        if value is None:
+            value = fallback[field]
+        if value is None:
+            if field in ("pvPowerW", "batteryVoltageV"):
+                return False
+            continue
+        low = -limit if field == "batteryCurrentA" else 0
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= limit:
+            return False
+    return True
+
+
+async def main(mac_address, model=None, include_history=True, debug_mppt=False, node_red=False):
+    logging.basicConfig(level=logging.DEBUG if debug_mppt else logging.INFO)
     logger = logging.getLogger(__name__)
     stop_event = asyncio.Event()
     mppt = PekawayBleMppt(logger=logger, debug_mppt=debug_mppt)
-
     _install_stop_handlers(stop_event)
-
-    reconnect_delay = 5.0
-    disconnect_streak = 0
-
+    if node_red:
+        _stop_with_parent(stop_event)
+        if stop_event.is_set():
+            return 0
+    emit(mac_address, "started", pid=os.getpid())
+    lost = False
     try:
-        logger.info("running initial bluetoothctl disconnect before first ble connect mac=%s", mac_address)
-        await mppt.hard_reset_bluetooth(mac_address)
-
+        async with ble_connection_slot(mac_address, stop_event,
+                                       prepare=lambda: mppt.disconnect_address(mac_address)) as adapter:
+            await mppt.connect(mac_address, adapter)
+            emit(mac_address, "connected")
+            if stop_event.is_set():
+                return 0
+            status = await asyncio.wait_for(
+                mppt.get_status(stop_event=stop_event, include_history=False), STATUS_TIMEOUT
+            )
+        history = None
+        last_history = float("-inf")
         while not stop_event.is_set():
-            try:
-                if not mppt.is_connected:
-                    await mppt.connect(mac_address)
-
-                status = await mppt.get_status(stop_event=stop_event, include_history=include_history)
-                if status is None:
-                    raise TimeoutError("MPPT status unavailable")
-                print(json.dumps(status, indent=2, sort_keys=True, ensure_ascii=False), flush=True)
-
-                reconnect_delay = 5.0
-                disconnect_streak = 0
+            packet = status["PekawayBLEMppt"]
+            if valid_measurement(packet, model):
+                if history is not None:
+                    packet["history"] = history
+                emit(mac_address, "sample", data=packet)
+            else:
+                logger.warning("Rejected implausible MPPT measurement for %s", mac_address)
+            if include_history and not stop_event.is_set() and monotonic() - last_history >= MPPT_HISTORY_CACHE_SECONDS:
+                last_history = monotonic()
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=MPPT_STATUS_POLL_INTERVAL)
-                except asyncio.TimeoutError:
-                    pass
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("MPPT poll cycle failed")
-                await mppt.disconnect()
-                disconnect_streak += 1
-
-                if disconnect_streak >= BLE_HARD_RESET_THRESHOLD:
-                    await mppt.hard_reset_bluetooth(mac_address)
-                    disconnect_streak = 0
-
-                if stop_event.is_set():
-                    break
-
-                logger.info("Retrying BLE connection in %.1f seconds", reconnect_delay)
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
-                except asyncio.TimeoutError:
-                    reconnect_delay = min(reconnect_delay * 2, 30.0)
+                    history = await asyncio.wait_for(
+                        mppt.get_history(stop_event=stop_event, running_days=packet.get("runningDays")), 7.0
+                    )
+                except (ConnectionError, TimeoutError):
+                    logger.debug("History unavailable for %s", mac_address)
+            deadline = monotonic() + MPPT_STATUS_POLL_INTERVAL
+            while not stop_event.is_set() and not mppt.link_lost.is_set() and monotonic() < deadline:
+                await asyncio.sleep(min(0.25, max(0, deadline - monotonic())))
+            if mppt.link_lost.is_set():
+                raise ConnectionError("BLE link lost")
+            if not stop_event.is_set():
+                status = await asyncio.wait_for(
+                    mppt.get_status(stop_event=stop_event, include_history=False), STATUS_TIMEOUT
+                )
+    except asyncio.CancelledError:
+        if not stop_event.is_set():
+            raise
+    except Exception as exc:
+        if not stop_event.is_set():
+            lost = True
+            logger.warning("MPPT %s unavailable: %s: %s", mac_address, type(exc).__name__, exc)
+            emit(mac_address, "offline")
     finally:
         await mppt.disconnect()
+        if lost:
+            await mppt.disconnect_address(mac_address)
+    return 1 if lost else 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Pekaway MPPT BLE poller")
-    parser.add_argument("mac_address", help="BLE MAC address of the MPPT")
+    parser.add_argument("mac_address", type=str.upper, help="BLE MAC address of the MPPT")
+    parser.add_argument("--model", choices=["S20", "S40"], help="Known current rating of the controller")
+    parser.add_argument("--node-red", action="store_true", help="stop if the parent Node-RED process exits")
     parser.add_argument(
         "--no-history",
         action="store_true",
@@ -1327,4 +1404,17 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    asyncio.run(main(args.mac_address, include_history=not args.no_history, debug_mppt=args.debug_mppt))
+    if not MAC_PATTERN.fullmatch(args.mac_address):
+        parser.error("invalid BLE MAC address")
+    try:
+        lock_fd = lock_controller(args.mac_address)
+    except BlockingIOError:
+        print(f"MPPT {args.mac_address}: Reader läuft bereits.", file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL)
+    except OSError as error:
+        print(f"MPPT {args.mac_address}: Gerätesperre fehlgeschlagen: {error}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        sys.exit(asyncio.run(main(args.mac_address, args.model, not args.no_history, args.debug_mppt, args.node_red)))
+    finally:
+        os.close(lock_fd)

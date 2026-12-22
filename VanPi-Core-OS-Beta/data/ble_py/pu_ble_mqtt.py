@@ -27,6 +27,7 @@ BLE connection:
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import json
 import logging
 import os
@@ -40,8 +41,9 @@ import time
 
 import paho.mqtt.client as mqtt
 from bleak import BleakClient, BleakScanner
+from ble_connection_priority import ble_connection_slot
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 SCHEMA_VERSION = 1
 
 LOG = logging.getLogger("pu_ble_mqtt")
@@ -57,6 +59,9 @@ BUFFER_LIMIT = 512
 # so "display sleep off" is sent periodically to keep it active.
 KEEPALIVE_COMMAND = "display_sleep_off"
 WRITE_TIMEOUT = 5
+INVERTER_RETRY_DELAY = 6.0
+INVERTER_RETRY_FEEDBACK = 5.5
+INVERTER_STATUS_MAX_AGE = 2.0
 SCAN_TIMEOUT = 15
 STATS_INTERVAL = 60
 MIN_ESTIMABLE_CURRENT = 0.05   # A
@@ -283,10 +288,11 @@ def make_status(snapshot, device_id, now=None):
     status = snapshot.get("status")
     if not snapshot.get("connected") or not status or not 0 <= now - status["timestamp"] <= MAX_AGE:
         return None
-    # Pending commands: show the target value until the device confirms it or the
-    # confirmation times out, so switches do not jump back in between.
+    # Keep the inverter's reported state visible during the transition. The
+    # pending list signals that an inverter command is still being verified.
     pending = snapshot.get("pending") or {}
-    s = {**status["values"], **{field: entry["target"] for field, entry in pending.items()}}
+    s = {**status["values"], **{field: entry["target"] for field, entry in pending.items()
+                               if field != "ac_output_on"}}
 
     last_bms = snapshot.get("last_bms")
     bms_fresh = last_bms is not None and 0 <= now - last_bms["timestamp"] <= MAX_AGE
@@ -640,7 +646,9 @@ class Bridge:
             if previous:
                 self.command_events.append((previous["command"], "superseded", {}))
             self.pending[field] = {"command": command, "target": target, "sent_at": now,
-                                   "deadline": now + self.confirm_timeout}
+                                   "deadline": now + self.confirm_timeout, "session_id": self.session_id,
+                                   "retry_at": now + INVERTER_RETRY_DELAY if field == "ac_output_on" and
+                                   self.confirm_timeout >= INVERTER_RETRY_DELAY + 3 else None}
 
     def confirm_commands(self, values, now):
         """Called with the lock held for every status frame."""
@@ -710,13 +718,43 @@ class Bridge:
             self.disconnect_reason = "link lost (device or radio)"
             LOG.warning("BLE link lost (Power Unit disconnected or radio supervision timeout)")
 
-    async def write_command(self, command, keepalive=False):
+    def inverter_pending(self, now):
+        """Return the active inverter transition while status frames are still arriving."""
+        with self.lock:
+            entry = self.pending.get("ac_output_on")
+            if (entry and self.status and entry["session_id"] == self.session_id and now < entry["deadline"] and
+                    0 <= now - self.status["timestamp"] <= INVERTER_STATUS_MAX_AGE):
+                return entry
+        return None
+
+    def claim_inverter_retry(self, entry):
+        """Check again under the write lock so a newer or confirmed command cancels the retry."""
+        now = time.time()
+        with self.lock:
+            status = self.status
+            if (self.commands_waiting or self.pending.get("ac_output_on") is not entry or
+                    entry["session_id"] != self.session_id or entry["retry_at"] is None or
+                    not entry["retry_at"] <= now < entry["deadline"] or not status or
+                    status["timestamp"] <= entry["sent_at"] or
+                    not 0 <= now - status["timestamp"] <= INVERTER_STATUS_MAX_AGE or
+                    status["values"]["ac_output_on"] == entry["target"]):
+                return False
+            entry["retry_at"] = None
+            deadline = entry["deadline"]
+            entry["deadline"] = min(max(deadline, now + INVERTER_RETRY_FEEDBACK), deadline + 2.0)
+            return True
+
+    async def write_command(self, command, keepalive=False, retry_entry=None):
         """All writes are serialised through write_lock."""
         packet = command_packet(command)
         async with self.write_lock:
             client = self.client
             if client is None or not client.is_connected:
                 raise RuntimeError("BLE not connected")
+            if retry_entry is not None:
+                if not self.claim_inverter_retry(retry_entry):
+                    return None
+                LOG.info("Command %s: retry 1/1 after no state change", command)
             started = time.monotonic()
             try:
                 await asyncio.wait_for(client.write_gatt_char(self.char_uuid, packet, response=True),
@@ -743,9 +781,8 @@ class Bridge:
         # No keepalive is started while a command is waiting.
         self.commands_waiting += 1
         try:
-            started = time.time()
             packet = await self.write_command(command)
-            self.command_sent(command, started)
+            self.command_sent(command)
             return packet
         finally:
             self.commands_waiting -= 1
@@ -762,12 +799,23 @@ class Bridge:
             raise
 
     async def keepalive_loop(self):
-        """Send a keepalive only when no command is waiting and the interval has
-        passed since the last write. A running keepalive delays a command by
-        at most one write."""
+        """Retry a pending inverter command once, otherwise keep the link awake."""
         while True:
             await asyncio.sleep(0.1)
-            if self.commands_waiting or time.monotonic() - self.last_write < self.keepalive:
+            if self.commands_waiting:
+                continue
+            now = time.time()
+            entry = self.inverter_pending(now)
+            if entry is not None:
+                # Status frames are still arriving. Give the inverter transition
+                # the write channel until it confirms or the window ends.
+                if entry["retry_at"] is not None and now >= entry["retry_at"]:
+                    try:
+                        await self.write_command(entry["command"], retry_entry=entry)
+                    except Exception as exc:
+                        LOG.warning("Inverter retry failed: %s", str(exc) or type(exc).__name__)
+                continue
+            if self.keepalive <= 0 or time.monotonic() - self.last_write < self.keepalive:
                 continue
             try:
                 await self.write_command(KEEPALIVE_COMMAND, keepalive=True)
@@ -854,24 +902,34 @@ class Bridge:
                 LOG.info("Scanning for %s ...", self.address)
                 device = await self.find_device()
                 LOG.info("Found %s (RSSI %s dBm), connecting ...", self.address, self.rssi)
-                async with BleakClient(device, disconnected_callback=self.on_disconnected,
-                                       adapter=self.adapter) as client:
-                    self.client = client
+                async with AsyncExitStack() as session:
+                    client = None
                     try:
-                        with self.lock:
-                            self.connected = True
-                            self.reset_data()
-                            self.buffer.clear()
-                            self.session_id += 1
-                            self.session_started = time.time()
-                            self.metrics["reconnects"] = self.session_id - 1
-                        self.last_frame = time.time()
-                        self.last_write = 0.0   # keepalive right after connecting
-                        await client.start_notify(self.char_uuid, self.on_notify)
-                        if self.keepalive > 0:
+                        async with ble_connection_slot(
+                            self.address, self.stop_requested, self.adapter, device=device
+                        ) as adapter:
+                            client = await session.enter_async_context(
+                                BleakClient(device, disconnected_callback=self.on_disconnected,
+                                            bluez={"adapter": adapter} if adapter else {})
+                            )
+                            self.client = client
+                            with self.lock:
+                                self.connected = True
+                                self.reset_data()
+                                self.buffer.clear()
+                                self.session_id += 1
+                                self.session_started = time.time()
+                                self.metrics["reconnects"] = self.session_id - 1
+                            self.last_frame = first_frame_at = time.time()
+                            self.last_write = 0.0   # keepalive right after connecting
+                            await client.start_notify(self.char_uuid, self.on_notify)
                             tasks.append(asyncio.create_task(self.keepalive_loop()))
-                        tasks.append(asyncio.create_task(self.stats_loop()))
-                        LOG.info("BLE connected (session %d)", self.session_id)
+                            tasks.append(asyncio.create_task(self.stats_loop()))
+                            LOG.info("BLE connected (session %d)", self.session_id)
+                            deadline = self.loop.time() + min(self.frame_timeout, 12)
+                            while (client.is_connected and not self.stop_requested.is_set()
+                                   and self.last_frame == first_frame_at and self.loop.time() < deadline):
+                                await asyncio.sleep(0.1)
                         while client.is_connected and not self.stop_requested.is_set():
                             # Link is up but no frames arrive anymore: reconnect.
                             if time.time() - self.last_frame > self.frame_timeout:
@@ -884,7 +942,7 @@ class Bridge:
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
-                        if client.is_connected:
+                        if client is not None and client.is_connected:
                             try:
                                 await client.stop_notify(self.char_uuid)
                             except Exception:
@@ -907,6 +965,9 @@ class Bridge:
                                  time.time() - self.session_started, self.disconnect_reason or "unknown")
                         self.last_error = self.last_error or f"Disconnected: {self.disconnect_reason}"
                     self.connected = False
+                    for entry in self.pending.values():
+                        self.command_events.append((entry["command"], "error", {"error": "BLE disconnected"}))
+                    self.pending.clear()
             if not self.stop_requested.is_set():
                 await asyncio.sleep(3)
         await self.bluetoothctl_disconnect()
@@ -1036,7 +1097,7 @@ class MqttBridge:
                 if self.stop_event.is_set() or time.monotonic() - received > 5:
                     raise ValueError("Command expired")
                 self.result(command, "sent", packet=self.bridge.send_command(command))
-                self.wake.set()   # publish the pending target value right away
+                self.wake.set()   # publish the pending command right away
             except Exception as exc:
                 self.result(command, "error", error=str(exc) or type(exc).__name__)
             finally:

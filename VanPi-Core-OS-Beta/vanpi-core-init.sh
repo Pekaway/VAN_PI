@@ -387,9 +387,9 @@ fi
 echo -e "${Cyan}Downloading .tft files for NSPanel and Pekaway Touchdisplay${NC}"
 mv ~/VAN_PI/VanPi-Core-OS-Beta/data/userdata/NSPanel/VanPI_NSPANEL.tft ~/pekaway/userdata/NSPanel/VanPI_NSPANEL.tft
 mv ~/VAN_PI/VanPi-Core-OS-Beta/data/userdata/NSPanel/autoexec.be ~/pekaway/userdata/NSPanel/autoexec.be
-sudo rm /boot/*.tft
-sudo chown root:root ~/VAN_PI/VanPi-Core-OS-Beta/touchdisplay/PekawayTouch.tft # cannot preserve ownership in root directory
-sudo mv ~/VAN_PI/VanPi-Core-OS-Beta/touchdisplay/PekawayTouch.tft /boot/PekawayTouch.tft
+for touch_file in PekawayTouch2.1.1.tft PekawayTouch2.1.1_180.tft; do
+    sudo cp -- "$HOME/VAN_PI/VanPi-Core-OS-Beta/touchdisplay/$touch_file" "/boot/firmware/$touch_file" || exit 1
+done
 
 # move the original pythonsqlite.db file to the correct location
 mv ~/VAN_PI/VanPi-Core-OS-Beta/misc/pythonsqlite.db ~/pekaway/pythonsqlite.db

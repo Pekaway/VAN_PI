@@ -175,48 +175,26 @@ def thread2(threadname):
          
      except:
         print("error")
-    while True:
-    
-        # AnalogIn accepts channel numbers in both ADS1x15 2.x and 3.x.
-        chan = AnalogIn(adc, 0, 1)
-        print(f"Channel 0: {chan.value} {chan.voltage}")
-        micros = int(round(time.time() * 1000000))
-        #adc1.gain = 2#gains[0]
-        #adc.gain = 16#gains[5]
-        Io = AnalogIn(adc, 0, 1)
-        #print(f"Io: {Io}")
-        #print(f"gain Vo: {adc.gain}")
-        print(f"factorI: {factorI}")
-        adc.gain = 16  # Set the gain for the ADC
-        I = (0.256*Io.value/32768)*(int(factorI)/0.075)
-        amps = I
-        if(amps > 0):
-              amps = 0 - amps
-        else:
-              amps = amps * -1
-        print(f"ampere: {amps}")
-        adc1.gain = 2  # Set the gain for the ADC
-        Vo = AnalogIn(adc1, 2, 3)
-        print(f"Channel 3: {Vo.value} {Vo.voltage}")
-        V = ((2.048*Vo.value/32768)*11.9)+0.6
-        #V += 0.6
-        volts = V*-1
-        print(f"Volt V: {V}")
-        watthours = watthours + V*amps*timeDiff/(1000000*60*60) #W=V*I*t 
-        #watthours += V * amps * timeDiff / (1000000 * 60 * 60)  # W=V*I*t
+    adc.gain = 16
+    adc1.gain = 2
+    current_channel = AnalogIn(adc, 0, 1)
+    voltage_channel = AnalogIn(adc1, 2, 3)
+    level_channels = [AnalogIn(adc2, channel) for channel in range(4)]
 
+    while True:
+        cycle_started = time.monotonic_ns()
+        micros = int(round(time.time() * 1000000))
+        I = (0.256 * current_channel.value / 32768) * (int(factorI) / 0.075)
+        amps = -I
+        V = ((2.048 * voltage_channel.value / 32768) * 11.9) + 0.6
+        volts = -V
+        watthours += V * amps * timeDiff / (1000000 * 60 * 60)
         if watthours > MaxWatthours:
             watthours = MaxWatthours
 
-        tVI = [micros, V, I]
-
         if count > 5:
-            level1 = AnalogIn(adc2, 0).value
-            level2 = AnalogIn(adc2, 1).value
-            level3 = AnalogIn(adc2, 2).value
-            level4 = AnalogIn(adc2, 3).value
+            level1, level2, level3, level4 = (channel.value for channel in level_channels)
             count = 0
-            print("ads THREAD running")
             checknumber = random.randint(1, 1000000)
 
         time.sleep(0.2)
@@ -224,18 +202,14 @@ def thread2(threadname):
 
         if len(VArr) > 10:
             VArr.pop(0)
-        VArr.append(tVI)
-
-        tLEV = [level1, level2]
+        VArr.append([micros, V, I])
 
         if len(VArr2) > 2:
             VArr2.pop(0)
-        VArr2.append(tLEV)
+        VArr2.append([level1, level2])
 
-        totime = int(round(time.time() * 1000000))
-        while (totime - micros) < 125000:  # 8 samples/S = 125000 us
-            totime = int(round(time.time() * 1000000))
-        timeDiff = totime - micros
+        timeDiff = (time.monotonic_ns() - cycle_started) / 1000
+
 
 # Database handling
 def thread3(threadname):

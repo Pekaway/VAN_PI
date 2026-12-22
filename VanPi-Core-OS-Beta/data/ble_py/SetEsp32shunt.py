@@ -1,6 +1,7 @@
 import sys
 import asyncio
 from bleak import BleakClient
+from ble_connection_priority import ble_connection_slot
 
 # UUIDs for the characteristics
 WRITE_SOC_UUID = "63d58a25-c22b-4586-b297-f1e310b7b0bc"
@@ -8,15 +9,9 @@ WRITE_AMPHOURS_UUID = "38f2bd70-d659-4970-86c1-061e24700a6e"
 
 async def write_data(mac_address, char_uuid, data):
     try:
-        client = BleakClient(mac_address)
-        if not client.is_connected:
-            await client.connect()
-
-        await client.write_gatt_char(char_uuid, bytearray(data.encode()))
-
-        if client.is_connected:
-            await client.disconnect()
-
+        async with ble_connection_slot(mac_address, asyncio.Event()) as adapter:
+            async with BleakClient(mac_address, bluez={"adapter": adapter} if adapter else {}) as client:
+                await asyncio.wait_for(client.write_gatt_char(char_uuid, bytearray(data.encode())), 12)
         return True
     except Exception as e:
         print("Error:", e)

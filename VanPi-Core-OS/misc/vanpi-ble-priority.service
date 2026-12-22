@@ -1,0 +1,11 @@
+[Unit]
+Description=Temporary WLAN coexistence priority for BLE connection startup
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/sbin/vanpi-wifi-bt-coexistence wlan0 boost
+ExecStopPost=/usr/local/sbin/vanpi-wifi-bt-coexistence wlan0 reset
+TimeoutStartSec=8s
+TimeoutStopSec=5s
+RuntimeMaxSec=118s

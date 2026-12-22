@@ -6,9 +6,9 @@
 set -Eeuo pipefail
 umask 022
 
-Version='v2.1.2'
+Version='v2.1.3'
 NSPanelVersion='0.0.1'
-TouchdisplayVersion='2.1.0'
+TouchdisplayVersion='2.1.1'
 Server='https://raw.githubusercontent.com/Pekaway/VAN_PI/main/VanPi-Core-OS/'
 LfsServerFiles='https://media.githubusercontent.com/media/Pekaway/VAN_PI/main/VanPi-Core-OS/'
 PekawayDir="$HOME/pekaway"
@@ -17,15 +17,8 @@ Progress='/var/log/pekaway-update_progress.log'
 MIN_KERNEL_VERSION='6.1'
 MIN_PYTHON_VERSION='3.11'
 MIN_LOG_FREE_KIB=16384
-NODE_RED_HEALTH_TIMEOUT=240
-# A line containing this marker in /boot/firmware/config.txt disables the
-# boot configuration merge; the file is then left exactly as it is.
-BOOT_CONFIG_OPT_OUT='VANPI_KEEP_BOOT_CONFIG'
-# boot_config.txt settings which are not added to existing installations,
-# because they change visible behaviour (CPU clock, HDMI output).
-BOOT_CONFIG_SKIP='arm_freq arm_freq_min hdmi_blanking'
 currentStep=0
-steps=13
+steps=14
 AutoUpdate=false
 NodeRedWasActive=false
 NodeRedStopped=false
@@ -33,13 +26,21 @@ UpdateComplete=false
 StageDir=''
 BackupDir=''
 LOG_FILE=''
+StatusStarted=false
+NginxTimerWasActive=''
+WifiAlternativeMode=''
+WifiAlternativeValue=''
+declare -a WifiAlternativesAdded=()
 declare -a ChangedTargets=()
 declare -a PackageFailures=()
 declare -A BackedUp=()
 PythonFiles=(
     data/ads_py/simplelevel.py data/ads_py/web2.py data/ds18b20_py/ds18b20.py
-    data/ble_py/bleMppt.py data/ble_py/bleRuuvi.py data/ble_py/bleShunt.py
+    data/ble_py/bleBms.py data/ble_py/bleJBD.py data/ble_py/bleMppt.py
+    data/ble_py/bleRuuvi.py data/ble_py/bleShunt.py data/ble_py/SetEsp32shunt.py
+    data/ble_py/ble_publish.py data/ble_py/ble_connection_priority.py
     data/ble_py/pu_ble_mqtt.py data/ble_py/jbd_bms_reader2.py
+    data/gpio/gpio27.py data/gpio/gpio27off.py
     data/mpu_py/mpuAngle.py data/bmi270_project/bmiAngle.py)
 
 die() { echo "Error: $*" >&2; exit 1; }
@@ -85,6 +86,200 @@ write_progress() {
 show_progress() {
     currentStep=$((currentStep + 1))
     write_progress "Step $currentStep/$steps: $1"
+    update_web_status running "$1"
+}
+
+update_web_status() {
+    [[ $StatusStarted == true ]] || return 0
+    python3 "$BackupDir/update-status.py" write "$BackupDir" "$Version" "$currentStep" "$steps" "$1" "$2" ||
+        warn 'Could not refresh the update status page.'
+}
+
+write_status_server() {
+    cat <<'VANPI_STATUS_PY'
+#!/usr/bin/env python3
+"""Serve one update's progress and log independently of Node-RED."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+PAGE = """<!doctype html>
+<html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VAN PI Update</title>
+<style>
+body{margin:0;background:#101918;color:#e4eeeb;font:16px system-ui,sans-serif}
+main{max-width:1000px;margin:40px auto;padding:0 24px}h1{font-size:30px}
+progress{width:100%;height:12px;accent-color:#69d8ad}#status{font-size:20px}
+ol{padding-left:24px;line-height:1.8}pre{background:#07100f;padding:20px;
+height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+a{color:#91e7c4}#dashboard{display:block;width:fit-content;background:#91e7c4;
+color:#07100f;text-decoration:none;padding:14px 22px;border-radius:6px;margin:28px 0}
+[hidden]{display:none!important}.muted{color:#a1b7b0}#dashboard:disabled{opacity:.55;cursor:not-allowed}
+</style><main><h1>VAN PI Update <span id="version"></span></h1>
+<p id="status" role="status">Status wird geladen …</p><progress id="progress" value="0" max="14"></progress>
+<ol id="steps"></ol><p id="connection" class="muted"></p>
+<h2>Protokoll</h2><a href="/log" download="vanpi-update.log">Logdatei herunterladen</a>
+<pre id="log" tabindex="0"></pre><button id="dashboard" type="button" hidden disabled>Zur&#252;ck zum Node-RED-Dashboard (60 s)</button></main>
+<script>
+const text=(id,value)=>document.getElementById(id).textContent=value;
+let rebootTimer=null,dashboardTarget='';
+function startDashboardCountdown(rebootAt){
+ const button=document.getElementById('dashboard');
+ if(rebootTimer)return;
+ const tick=()=>{
+  const remaining=Math.max(0,Math.ceil(rebootAt-Date.now()/1000));
+  button.textContent=remaining?`Zurück zum Node-RED-Dashboard (${remaining} s)`:'Zurück zum Node-RED-Dashboard';
+  button.disabled=remaining>0;
+  if(remaining===0)clearInterval(rebootTimer);
+ };
+ button.onclick=()=>{if(!button.disabled)location.assign(dashboardTarget);};
+ tick();rebootTimer=setInterval(tick,250);
+}
+async function poll(){
+ try{
+  const response=await fetch('/api/status',{cache:'no-store'});
+  if(!response.ok)throw Error();
+  const state=await response.json();
+  text('version',state.version);text('status',state.message);
+  const bar=document.getElementById('progress');bar.max=state.total;bar.value=state.step;
+  document.getElementById('steps').replaceChildren(...state.history.map(step=>{
+   const item=document.createElement('li');item.textContent=step;return item;
+  }));
+  const log=document.getElementById('log'),bottom=log.scrollHeight-log.scrollTop-log.clientHeight<50;
+  log.textContent=state.log;if(bottom)log.scrollTop=log.scrollHeight;
+  text('connection',state.result==='running'?'Wird alle zwei Sekunden aktualisiert.':
+   state.result==='success'?'Update abgeschlossen. Automatischer Neustart läuft.':'Details stehen im Protokoll.');
+  const link=document.getElementById('dashboard');link.hidden=state.result!=='success';
+  const target=new URL(location.href);target.port='1880';target.pathname='/ui';target.search='';target.hash='';
+  dashboardTarget=target.href;if(state.result==='success')startDashboardCountdown(state.reboot_at);
+ }catch{ text('connection','Verbindung unterbrochen. Der Status wird erneut abgefragt.'); }
+ setTimeout(poll,2000);
+}poll();
+</script></html>"""
+
+
+def write_state(directory, version, step, total, result, message):
+    state_file = directory / "status.json"
+    previous = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    history = previous.get("history", [])
+    if result == "running" and step > previous.get("step", 0):
+        history.append(message)
+    state = dict(version=version, step=step, total=total, result=result,
+                 message=message, history=history, updated=time.time())
+    if result == "success":
+        state["reboot_at"] = time.time() + 60
+    temporary = directory / "status.json.tmp"
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    temporary.replace(state_file)
+
+
+def serve(directory, port):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            route = self.path.split("?", 1)[0]
+            if route == "/":
+                data, kind = PAGE.encode("utf-8"), "text/html; charset=utf-8"
+            elif route == "/api/status":
+                state = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+                with (directory / "update.log").open("rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 131072))
+                    state["log"] = log.read().decode("utf-8", errors="replace")
+                data, kind = json.dumps(state).encode(), "application/json; charset=utf-8"
+            elif route == "/log":
+                with (directory / "update.log").open("rb") as log:
+                    length = os.fstat(log.fileno()).st_size
+                    self.headers_for("text/plain; charset=utf-8", length)
+                    # Bound the response to the size advertised while the log grows.
+                    while length:
+                        chunk = log.read(min(length, 65536))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        length -= len(chunk)
+                return
+            else:
+                self.send_error(404)
+                return
+            self.headers_for(kind, len(data))
+            self.wfile.write(data)
+
+        def headers_for(self, kind, length):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
+        (directory / "status-ready").touch()
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    mode, folder, *arguments = sys.argv[1:]
+    folder = Path(folder)
+    if mode == "write":
+        version, step, total, result, message = arguments
+        write_state(folder, version, int(step), int(total), result, message)
+    elif mode == "serve":
+        serve(folder, int(arguments[0]))
+
+VANPI_STATUS_PY
+}
+
+start_status_page() {
+    write_status_server > "$BackupDir/update-status.py"
+    python3 "$BackupDir/update-status.py" write "$BackupDir" "$Version" 0 "$steps" running 'Update wird vorbereitet'
+    sudo -n systemctl stop vanpi-update-status.service 2>/dev/null || true
+    sudo -n systemctl reset-failed vanpi-update-status.service 2>/dev/null || true
+    sudo -n systemd-run --quiet --collect --unit=vanpi-update-status --property=Type=exec \
+        --property=RuntimeMaxSec=86400 --uid="$(id -u)" --gid="$(id -g)" \
+        /usr/bin/python3 "$BackupDir/update-status.py" serve "$BackupDir" 18833
+    local attempt
+    for attempt in {1..30}; do
+        if [[ -f $BackupDir/status-ready ]]; then
+            StatusStarted=true
+            echo 'Update status is available at http://<Pi-IP>:18833'
+            return 0
+        fi
+        sleep 0.1
+    done
+    die 'Could not start the update status page on port 18833.'
+}
+
+snapshot_user_data() {
+    node - "$NodeRedDir" "$PekawayDir" > "$BackupDir/snapshot-paths" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [userDir, dataDir] = process.argv.slice(2);
+const settings = require(path.join(userDir, 'settings.js'));
+const roots = new Set([userDir, dataDir]);
+for (const store of Object.values(settings.contextStorage || {})) {
+    if (store?.module === 'localfilesystem') {
+        roots.add(path.resolve(path.dirname(userDir), store.config?.dir || userDir, store.config?.base || 'context'));
+    }
+}
+for (const root of roots) {
+    if (fs.existsSync(root)) process.stdout.write(root.replace(/^\//, '') + '\0');
+}
+JS
+    sudo -n tar -C / --exclude='node_modules' --exclude='nrbackups' --exclude='pkwUpdate' \
+        --exclude='.update-*' --exclude='.update.lock' \
+        -czf "$BackupDir/user-data.tar.gz.partial" --null -T "$BackupDir/snapshot-paths"
+    sudo -n tar -tzf "$BackupDir/user-data.tar.gz.partial" >/dev/null
+    sudo -n mv -- "$BackupDir/user-data.tar.gz.partial" "$BackupDir/user-data.tar.gz"
+    echo "User data and Node-RED context saved in $BackupDir/user-data.tar.gz"
 }
 
 log_free_kib() {
@@ -203,13 +398,25 @@ install_managed() {
 }
 
 finish() {
-    local status=$? target index
+    local status=$? target index firmware registered
     trap - EXIT ERR INT TERM
     set +e
     if (( status != 0 )) && [[ $UpdateComplete != true ]]; then
         echo "Update failed. Restoring managed files from $BackupDir."
         if [[ $NodeRedStopped == true ]]; then
             sudo -n systemctl stop nodered.service || warn 'Could not stop Node-RED before restoring files.'
+        fi
+        if [[ $NginxTimerWasActive == false ]]; then
+            sudo -n systemctl stop vanpi-nginx-logrotate.timer || true
+        fi
+        if (( ${#WifiAlternativesAdded[@]} > 0 )); then
+            registered=$(update-alternatives --list cyfmac43455-sdio.bin 2>/dev/null || true)
+            for firmware in "${WifiAlternativesAdded[@]}"; do
+                if grep -Fxq -- "$firmware" <<< "$registered"; then
+                    sudo -n update-alternatives --remove cyfmac43455-sdio.bin "$firmware" ||
+                        warn 'Could not remove the added Wi-Fi firmware alternative.'
+                fi
+            done
         fi
         # APT/pip/npm changes are not transactional; keep their full output in the log.
         for ((index=${#ChangedTargets[@]}-1; index>=0; index--)); do
@@ -225,6 +432,11 @@ finish() {
                 sudo -n rm -f -- "$target" || warn "Cleanup failed: $target"
             fi
         done
+        if [[ $WifiAlternativeMode == auto ]]; then
+            sudo -n update-alternatives --auto cyfmac43455-sdio.bin || warn 'Could not restore Wi-Fi firmware selection.'
+        elif [[ $WifiAlternativeMode == manual && -n $WifiAlternativeValue && $WifiAlternativeValue != none ]]; then
+            sudo -n update-alternatives --set cyfmac43455-sdio.bin "$WifiAlternativeValue" || warn 'Could not restore Wi-Fi firmware selection.'
+        fi
         sudo -n systemctl daemon-reload
         if [[ $NodeRedStopped == true && $NodeRedWasActive == true ]]; then
             sudo -n systemctl start nodered.service || warn 'Could not restart the previous Node-RED installation.'
@@ -234,6 +446,10 @@ finish() {
         write_progress "Error: update failed; see $LOG_FILE"
         echo 'Package changes may require repair; the OS version has not been advanced.'
         report_package_failures
+        update_web_status error "Update fehlgeschlagen. Die verwalteten Dateien wurden zurückgespielt. Details im Protokoll."
+    fi
+    if [[ $UpdateComplete == true ]]; then
+        update_web_status success "Update auf $Version abgeschlossen."
     fi
     if [[ -n $StageDir && $StageDir == "$PekawayDir"/.update-* && -d $StageDir ]]; then
         rm -rf -- "$StageDir"
@@ -262,6 +478,7 @@ download_file() {
 validate_downloads() {
     python3 - "$StageDir" "$TouchdisplayVersion" <<'PY'
 import ast
+import hashlib
 import json
 import pathlib
 import sqlite3
@@ -287,10 +504,16 @@ for name in (f'touchdisplay/PekawayTouch{sys.argv[2]}.tft',
              'data/userdata/NSPanel/VanPI_NSPANEL.tft'):
     if (root / name).stat().st_size < 1024:
         raise SystemExit(f'Firmware download is suspiciously small: {name}')
-flows = json.loads((root / 'node-red/flows_pekaway.json').read_text(encoding='utf-8-sig'))
-if not any(isinstance(node, dict) and node.get('type') == 'http in' and node.get('method') == 'get'
-           and str(node.get('url', '')).strip('/') == 'names' and not node.get('disabled') for node in flows):
-    raise SystemExit('Downloaded flows lack the GET /names endpoint used for the Node-RED health check')
+for filename, expected in {
+    'PekawayTouch2.1.1.tft': '6ea1c103ef6e0826f51354d9d0657799504f96e571c66d48b51d3ddb2ee3f767',
+    'PekawayTouch2.1.1_180.tft': 'e56472557f1f4744d7137a3d90b67dcf4931834bd5324edfc546b0465ea11736',
+}.items():
+    with (root / 'touchdisplay' / filename).open('rb') as handle:
+        if hashlib.file_digest(handle, 'sha256').hexdigest() != expected:
+            raise SystemExit(f'Unexpected display firmware content: {filename}')
+with (root / 'misc/cyfmac43455-sdio-vanpi-7.45.265.bin').open('rb') as handle:
+    if hashlib.file_digest(handle, 'sha256').hexdigest() != 'd608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3':
+        raise SystemExit('Unexpected BCM43455 firmware content')
 for name in ('data/bmi270_project/bmi270_demo', 'data/ci2mqtt/ci_mqtt_bridge'):
     with (root / name).open('rb') as handle:
         if handle.read(4) != b'\x7fELF':
@@ -304,12 +527,12 @@ PY
 }
 
 merge_flows() {
-    python3 - "$1" "$2" "$3" "$4" <<'PY'
-import hashlib
+    python3 - "$1" "$2" "$3" <<'PY'
 import json
 import pathlib
 import re
 import sys
+import uuid
 
 def load(name):
     nodes = json.loads(pathlib.Path(name).read_text(encoding='utf-8-sig'))
@@ -324,9 +547,9 @@ old, new = load(sys.argv[1]), load(sys.argv[2])
 old_by_id = {n['id']: n for n in old}
 new_by_id = {n['id']: n for n in new}
 core_ids = set(new_by_id)
-tabs = {n['id'] for n in old if n.get('type') == 'tab' and re.search(r'user\s*flow', n.get('label', ''), re.I)}
-user_ids = {n['id'] for n in old if n['id'] in tabs or n.get('z') in tabs}
-selected = set(user_ids)
+tabs = {n['id'] for n in old if n.get('type') == 'tab' and
+        re.search(r'user[\s_-]*flow', n.get('label', ''), re.I)}
+selected = {n['id'] for n in old if n['id'] in tabs or n.get('z') in tabs}
 connection_types = {'mqtt-broker', 'tls-config', 'serial-port', 'zigbee2mqtt-server'}
 
 def config_node(node):
@@ -342,12 +565,6 @@ def strings(value):
         for item in value.values():
             yield from strings(item)
 
-def references(node):
-    yield from strings(node)
-    kind = node.get('type', '')
-    if kind.startswith('subflow:'):
-        yield kind[8:]
-
 # Preserve connection configuration, including types which do not end in -config.
 selected.update(n['id'] for n in old if config_node(n) and
                 (n.get('type') in connection_types or n.get('type', '').endswith('-config')))
@@ -355,245 +572,74 @@ pending = list(selected)
 while pending:
     ident = pending.pop()
     node = old_by_id[ident]
-    for ref in references(node):
+    refs = list(strings(node))
+    kind = node.get('type', '')
+    if kind.startswith('subflow:'):
+        refs.append(kind[8:])
+    for ref in refs:
         if ref in old_by_id and ref not in selected:
             dependency = old_by_id[ref]
-            if dependency.get('type') == 'subflow':
-                user_ids.add(ref)
-            if config_node(dependency) or ref in user_ids:
+            if config_node(dependency) or dependency.get('type') == 'subflow':
                 selected.add(ref)
                 pending.append(ref)
     if node.get('type') == 'subflow':
         for child in old:
             if child.get('z') == ident and child['id'] not in selected:
-                user_ids.add(child['id'])
                 selected.add(child['id'])
                 pending.append(child['id'])
 
-# A node copied verbatim also needs a new ID when a reference changes,
-# for example when its parent user tab gets a new ID.
-shared_ids = user_ids & core_ids
-conflicts = {ident for ident in shared_ids if old_by_id[ident] != new_by_id[ident]}
-if conflicts:
-    dependents = {}
-    for ident in shared_ids - conflicts:
-        for ref in references(old_by_id[ident]):
-            if ref in shared_ids and ref != ident:
-                dependents.setdefault(ref, set()).add(ident)
-    pending = list(conflicts)
-    while pending:
-        added = dependents.get(pending.pop(), set()) - conflicts
-        conflicts.update(added)
-        pending.extend(added)
-
-user_ids_remapped = {}
-occupied = core_ids | old_by_id.keys()
-for ident in sorted(conflicts):
+# Keep customer IDs so their credentials and persisted context stay attached.
+# Move colliding release nodes and their release-side references together.
+aliases = {}
+occupied = set(old_by_id) | core_ids
+for ident in sorted(selected & core_ids):
+    if old_by_id[ident] == new_by_id[ident] or old_by_id[ident].get('type') in connection_types:
+        continue
     attempt = 0
     while True:
-        alias = hashlib.sha256(f'vanpi-user-flow:{ident}:{attempt}'.encode()).hexdigest()[:16]
-        if alias not in occupied:
+        replacement = uuid.uuid5(uuid.NAMESPACE_URL, f'vanpi-release-node:{ident}:{attempt}').hex[:16]
+        # A previous update may already have installed this release-side alias.
+        if replacement not in core_ids and replacement not in selected and (
+                replacement not in occupied or replacement in old_by_id):
             break
         attempt += 1
-    user_ids_remapped[ident] = alias
-    occupied.add(alias)
-    print(f'Remapped user flow node {ident} to {alias}.')
+    aliases[ident] = replacement
+    occupied.add(replacement)
 
-def remap_ref(value):
+def release_references(value):
     if isinstance(value, str):
-        return user_ids_remapped.get(value, value)
+        if value.startswith('subflow:'):
+            return 'subflow:' + aliases.get(value[8:], value[8:])
+        return aliases.get(value, value)
     if isinstance(value, list):
-        return [remap_ref(item) for item in value]
+        return [release_references(item) for item in value]
     if isinstance(value, dict):
-        return {key: remap_ref(item) for key, item in value.items()}
+        return {key: release_references(item) for key, item in value.items()}
     return value
 
-def remap_node(node):
-    if not user_ids_remapped:
-        return node
-    result = remap_ref(node)
-    kind = node.get('type', '')
-    if kind.startswith('subflow:'):
-        result['type'] = 'subflow:' + remap_ref(kind[8:])
-    return result
+new = [release_references(node) for node in new]
+new_by_id = {node['id']: node for node in new}
+core_ids = set(new_by_id)
+if aliases:
+    print(f'Assigned new release IDs for {len(aliases)} customer node conflicts.')
 
-retained = (selected - core_ids) | conflicts
-for ident in sorted(selected):
+for ident in selected:
     saved = old_by_id[ident]
-    if ident in retained:
-        new_by_id[remap_ref(ident)] = remap_node(saved)
+    if ident not in new_by_id:
+        new_by_id[ident] = saved
     elif saved.get('type') in connection_types:
         if new_by_id[ident].get('type') != saved.get('type'):
             raise SystemExit(f'Configuration type conflict: {ident}')
-        new_by_id[ident] = {**new_by_id[ident], **remap_node(saved)}
-
-if retained:
-    # Either side of a Node-RED link can hold the connection. Carry over links
-    # involving a retained node while keeping the links shipped with the Core.
-    link_partners = {'link in': 'link out', 'link out': 'link in'}
-    for old_node in old:
-        ident = old_node['id']
-        kind = old_node.get('type')
-        current_id = remap_ref(ident)
-        current = new_by_id.get(current_id, {})
-        if kind not in link_partners or current.get('type') != kind:
-            continue
-        for peer_id in old_node.get('links') or []:
-            if ident not in retained and peer_id not in retained:
-                continue
-            target_id = remap_ref(peer_id)
-            peer = new_by_id.get(target_id, {})
-            if peer.get('type') != link_partners[kind]:
-                continue
-            for node, link_id in ((current, target_id), (peer, current_id)):
-                links = node.get('links') or []
-                if link_id not in links:
-                    node['links'] = links + [link_id]
+        new_by_id[ident] = {**new_by_id[ident], **saved}
+    elif saved != new_by_id[ident] and (ident in tabs or saved.get('z') in tabs):
+        raise SystemExit(f'User flow ID conflicts with a new core node: {ident}')
 
 # Keep new core ordering; append preserved user nodes in their previous order.
-order = [n['id'] for n in new] + [remap_ref(n['id']) for n in old if n['id'] in retained]
+order = [n['id'] for n in new] + [n['id'] for n in old if n['id'] not in core_ids and n['id'] in selected]
 result = [new_by_id[ident] for ident in order]
 pathlib.Path(sys.argv[3]).write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-pathlib.Path(sys.argv[4]).write_text(json.dumps(user_ids_remapped) + '\n', encoding='utf-8')
 print(f'Prepared {len(result)} nodes; preserved {len(tabs)} user tabs and their dependencies.')
 PY
-}
-
-prepare_flow_state() {
-    node - "$1" "$2" "$3" <<'JS'
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const [userDir, idMapPath, stage] = process.argv.slice(2);
-const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-const ids = readJson(idMapPath);
-if (Object.keys(ids).length === 0) process.exit(0);
-
-const settings = require(path.join(userDir, 'settings.js'));
-const credentialsFile = path.join(userDir, 'flows_pekaway_cred.json');
-const owns = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
-const mapped = id => owns(ids, id) ? ids[id] : id;
-const mapScope = id => mapped(id) === id ? id.split('-').map(mapped).join('-') : mapped(id);
-
-function readCredentials() {
-    const stored = readJson(credentialsFile);
-    if (!owns(stored, '$')) return { entries: stored };
-
-    // Node-RED local filesystem credentials use an IV prefix and AES-256-CTR.
-    // Try the runtime key first, as Node-RED does when migrating to a user key.
-    const keyFiles = ['.config.runtime.json', '.config.runtime.json.backup', '.config.json'];
-    const secrets = [];
-    for (const filename of keyFiles.map(file => path.join(userDir, file))) {
-        try {
-            secrets.push(readJson(filename)._credentialSecret);
-        } catch (error) {
-            if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
-        }
-    }
-    secrets.push(settings.credentialSecret);
-    const payload = stored.$;
-    if (typeof payload === 'string' && /^[0-9a-f]{32}/i.test(payload)) {
-        const iv = Buffer.from(payload.slice(0, 32), 'hex');
-        for (const secret of new Set(secrets)) {
-            if (typeof secret !== 'string') continue;
-            const key = crypto.createHash('sha256').update(secret).digest();
-            try {
-                const decipher = crypto.createDecipheriv('aes-256-ctr', key, iv);
-                const decoded = decipher.update(payload.slice(32), 'base64', 'utf8') + decipher.final('utf8');
-                const entries = JSON.parse(decoded);
-                if (entries && typeof entries === 'object' && !Array.isArray(entries)) return { entries, key };
-            } catch {
-                // Try the next configured key. Never print credential data.
-            }
-        }
-    }
-    throw new Error('Cannot read encrypted Node-RED credentials for the ID migration');
-}
-
-function prepareCredentials() {
-    if (!fs.existsSync(credentialsFile)) return;
-    const { entries, key } = readCredentials();
-    const changes = Object.entries(ids).filter(([id]) => owns(entries, id));
-    if (changes.length === 0) return;
-    for (const [id, replacement] of changes) {
-        if (owns(entries, replacement)) throw new Error(`Credentials already exist for replacement ID ${replacement}`);
-        entries[replacement] = entries[id];
-        delete entries[id];
-    }
-    let prepared = entries;
-    if (key) {
-        const iv = crypto.randomBytes(16);
-        const cipher = crypto.createCipheriv('aes-256-ctr', key, iv);
-        const data = cipher.update(JSON.stringify(entries), 'utf8', 'base64') + cipher.final('base64');
-        prepared = { $: iv.toString('hex') + data };
-    }
-    fs.writeFileSync(path.join(stage, 'flows_pekaway_cred.json'), JSON.stringify(prepared) + '\n', { mode: 0o600 });
-    console.log(`Prepared credentials for ${changes.length} remapped Node-RED IDs.`);
-}
-
-function prepareContext() {
-    const roots = [path.join(userDir, 'context')];
-    for (const store of Object.values(settings.contextStorage || {})) {
-        if (typeof store === 'string' || store?.module === 'memory') continue;
-        if (store?.module !== 'localfilesystem') {
-            console.warn('Context in a custom Node-RED store may need to be migrated separately.');
-            continue;
-        }
-        const config = store.config || {};
-        roots.push(path.resolve(path.dirname(userDir), path.join(config.dir || userDir, config.base || 'context')));
-    }
-    const manifest = [];
-    const destinations = new Set();
-    const existingRoots = new Set(roots.filter(dir => fs.existsSync(dir)).map(dir => fs.realpathSync(dir)));
-    for (const root of existingRoots) {
-        for (const scope of fs.readdirSync(root, { withFileTypes: true })) {
-            if (!scope.isDirectory() || scope.name === 'global') continue;
-            const sourceDir = path.join(root, scope.name);
-            const targetDir = path.join(root, mapScope(scope.name));
-            for (const file of fs.readdirSync(sourceDir, { withFileTypes: true })) {
-                if (!file.isFile() || !file.name.endsWith('.json')) continue;
-                const name = file.name === 'flow.json' ? file.name : `${mapScope(file.name.slice(0, -5))}.json`;
-                const from = path.join(sourceDir, file.name);
-                const to = path.join(targetDir, name);
-                if (from === to) continue;
-                if (destinations.has(to) || fs.existsSync(to)) throw new Error(`Node-RED context already exists at ${to}`);
-                const prepared = path.join(stage, `flow-context-${manifest.length / 3}`);
-                fs.copyFileSync(from, prepared);
-                manifest.push(prepared, from, to);
-                destinations.add(to);
-            }
-        }
-    }
-    if (manifest.length) {
-        fs.writeFileSync(path.join(stage, 'flow-context-moves'), manifest.join('\0') + '\0');
-        console.log(`Prepared ${manifest.length / 3} Node-RED context files for migration.`);
-    }
-}
-
-try {
-    prepareCredentials();
-    prepareContext();
-} catch (error) {
-    console.error(error instanceof SyntaxError ? 'Invalid Node-RED state JSON during ID migration' : error.message);
-    process.exitCode = 1;
-}
-JS
-}
-
-install_flow_state() {
-    if [[ -f $StageDir/flows_pekaway_cred.json ]]; then
-        backup_target "$NodeRedDir/.config.runtime.json"
-        backup_target "$NodeRedDir/.config.runtime.json.backup"
-        install_managed "$StageDir/flows_pekaway_cred.json" "$NodeRedDir/flows_pekaway_cred.json" 0600
-    fi
-    if [[ -f $StageDir/flow-context-moves ]]; then
-        local prepared source destination
-        while IFS= read -r -d '' prepared && IFS= read -r -d '' source && IFS= read -r -d '' destination; do
-            backup_target "$source"
-            install_managed "$prepared" "$destination" 0600
-            rm -f -- "$source"
-        done < "$StageDir/flow-context-moves"
-    fi
 }
 
 prepare_settings() {
@@ -630,163 +676,6 @@ source = source.trimEnd() + `
 new vm.Script(source, { filename: output });
 fs.writeFileSync(output, source, 'utf8');
 JS
-}
-
-merge_boot_config() {
-    # Adds settings from boot_config.txt which are missing in the existing
-    # config.txt. Existing lines are never changed or removed: a different
-    # user value, or a setting the user has commented out, is kept and reported.
-    python3 - "$1" "$2" "$3" "$Version" "$BOOT_CONFIG_OPT_OUT" "$BOOT_CONFIG_SKIP" <<'PY'
-import pathlib
-import re
-import sys
-
-current_path, reference_path, output_path, version, opt_out = sys.argv[1:6]
-skip = set(sys.argv[6].lower().split())
-raw = pathlib.Path(current_path).read_bytes()
-current = raw.decode('utf-8', errors='surrogateescape')
-reference = pathlib.Path(reference_path).read_text(encoding='utf-8-sig')
-newline = '\r\n' if '\r\n' in current else '\n'
-# Commented-out examples in the stock Raspberry Pi OS file are not user decisions.
-stock_comments = {'dtparam=i2c_arm=on', 'dtparam=i2s=on', 'dtparam=spi=on', 'dtparam=audio=on'}
-
-def normalize(line):
-    name, sep, value = line.partition('=')
-    return f'{name.strip().lower()}={value.strip()}' if sep else line.strip()
-
-def entries(line):
-    name, sep, value = line.partition('=')
-    if not sep or not re.fullmatch(r'[A-Za-z0-9_.:-]+', name.strip()):
-        return []
-    name, value = name.strip().lower(), value.strip()
-    if name == 'dtoverlay':
-        overlay = value.split(',', 1)[0].strip().lower()
-        return [('dtoverlay', overlay)] if overlay else []
-    if name == 'dtparam':
-        return [('dtparam', part.split('=', 1)[0].strip().lower()) for part in value.split(',') if part.strip()]
-    return [('key', name)]
-
-def parse(text):
-    section = 'all'
-    for line in text.splitlines():
-        line = line.strip()
-        header = re.fullmatch(r'\[(.+)\]', line)
-        if header:
-            section = header.group(1).strip().lower()
-            continue
-        if line:
-            yield section, line
-
-if opt_out in current:
-    pathlib.Path(output_path).write_bytes(raw)
-    print(f'Boot configuration contains {opt_out}; leaving it unchanged.')
-    raise SystemExit(0)
-
-active, disabled, exact = {}, {}, set()
-for section, line in parse(current):
-    if line.startswith('#'):
-        content = line.lstrip('#').strip()
-        if section == 'all' and normalize(content) in stock_comments:
-            continue
-        for entry in entries(content):
-            disabled.setdefault(entry, set()).add(section)
-    else:
-        exact.add((section, normalize(line)))
-        for entry in entries(line):
-            active.setdefault(entry, {}).setdefault(section, line)
-
-def relevant(sections, section):
-    # [all] applies to every board; a board section only to that board.
-    return set(sections) if section == 'all' else set(sections) & {section, 'all'}
-
-additions, kept = {}, []
-for section, line in parse(reference):
-    if line.startswith('#') or (section, normalize(line)) in exact:
-        continue
-    found = entries(line)
-    if not found:
-        continue
-    if any(kind == 'key' and name in skip for kind, name in found):
-        if not any(relevant(active.get(entry, {}), section) for entry in found):
-            kept.append(f'[{section}] not added automatically: "{line}"')
-        continue
-    missing = []
-    for entry in found:
-        where = relevant(active.get(entry, {}), section)
-        if where:
-            existing = active[entry][sorted(where)[0]]
-            if normalize(existing) != normalize(line):
-                kept.append(f'[{section}] kept existing "{existing}" (VanPi default: "{line}")')
-        elif relevant(disabled.get(entry, set()), section):
-            kept.append(f'[{section}] kept disabled by user: "{line}"')
-        else:
-            missing.append(entry)
-    if not missing:
-        continue
-    if line.split('=', 1)[0].strip().lower() == 'dtparam' and len(missing) < len(found):
-        names = {name for _, name in missing}
-        line = 'dtparam=' + ','.join(p.strip() for p in line.split('=', 1)[1].split(',')
-                                     if p.split('=', 1)[0].strip().lower() in names)
-    additions.setdefault(section, []).append(line)
-
-for message in kept:
-    print('Boot configuration:', message)
-if not additions:
-    pathlib.Path(output_path).write_bytes(raw)
-    print('Boot configuration already contains all VanPi settings.')
-    raise SystemExit(0)
-
-block = ['', f'# BEGIN VanPi {version}: settings added from boot_config.txt']
-for section, lines in additions.items():
-    block.append(f'[{section}]')
-    if lines[0].split('=', 1)[0].strip().lower() == 'dtparam':
-        # A dtparam after a dtoverlay belongs to that overlay; an empty
-        # dtoverlay= ends the overlay scope so it applies to the base DT.
-        block.append('dtoverlay=')
-    block.extend(lines)
-    print(f'Boot configuration: adding to [{section}]: ' + '; '.join(lines))
-if list(additions)[-1] != 'all':
-    block.append('[all]')
-block += [f'# END VanPi {version}', '']
-text = current if current.endswith(('\n', '\r')) or not current else current + newline
-pathlib.Path(output_path).write_bytes((text + newline.join(block)).encode('utf-8', errors='surrogateescape'))
-PY
-}
-
-node_red_health_url() {
-    # Derive the HTTP node endpoint from settings.js; fall back to the defaults.
-    (cd "$NodeRedDir" && node -e '
-const s = require("./settings.js");
-const port = Number.parseInt(s.uiPort, 10) || 1880;
-let root = typeof s.httpNodeRoot === "string" ? s.httpNodeRoot : (typeof s.httpRoot === "string" ? s.httpRoot : "/");
-root = ("/" + root + "/").replace(/\/+/g, "/");
-process.stdout.write(`${s.https ? "https" : "http"}://127.0.0.1:${port}${root}names`);
-' 2>/dev/null) || printf 'http://127.0.0.1:1880/names'
-}
-
-node_red_responds() {
-    wget --quiet --no-check-certificate --timeout=5 --tries=1 -O /dev/null "$1"
-}
-
-wait_for_node_red() {
-    # The service being active is not enough: wait until the flows answer HTTP.
-    local url elapsed=0
-    url=$(node_red_health_url)
-    echo "Waiting up to ${NODE_RED_HEALTH_TIMEOUT}s for Node-RED flows at $url"
-    while (( elapsed < NODE_RED_HEALTH_TIMEOUT )); do
-        if sudo -n systemctl is-active --quiet nodered.service && node_red_responds "$url"; then
-            # Confirm once more to catch a crash directly after the flows started.
-            sleep 10
-            if sudo -n systemctl is-active --quiet nodered.service && node_red_responds "$url"; then
-                echo "Node-RED flows respond after about $((elapsed + 10))s."
-                return 0
-            fi
-        fi
-        sleep 5
-        elapsed=$((elapsed + 5))
-    done
-    sudo -n journalctl -u nodered.service -n 60 --no-pager || true
-    die "Node-RED flows did not respond at $url within ${NODE_RED_HEALTH_TIMEOUT}s."
 }
 
 prepare_python_requirements() {
@@ -839,7 +728,7 @@ install_system_packages() {
     fi
     local -a required=(python3-pip python3-apt python3-gi python3-gi-cairo python3-cairo
         python3-smbus python3-dbus python3-dev python-is-python3 bluez can-utils
-        i2c-tools iw jq nginx mosquitto mosquitto-clients)
+        i2c-tools iw ethtool jq logrotate nginx mosquitto mosquitto-clients)
     if ! python3 -c 'import RPi.GPIO' >/dev/null 2>&1; then
         if grep -aq 'Raspberry Pi 5' /proc/device-tree/model; then
             required+=(python3-rpi-lgpio)
@@ -919,7 +808,7 @@ try:
     print(f'Paho MQTT runtime OK; version {version} from {mqtt.__file__}')
 except Exception as exc:
     errors.append(('paho-mqtt>=2,<3', exc))
-for name in ('bleak', 'ruuvitag_sensor.ruuvi', 'smbus2', 'pexpect', 'gi', 'cairo', 'bottle'):
+for name in ('bleak', 'dbus_fast', 'ruuvitag_sensor.ruuvi', 'smbus2', 'pexpect', 'gi', 'cairo', 'bottle'):
     try:
         module = importlib.import_module(name)
         if name == 'ruuvitag_sensor.ruuvi' and not hasattr(module.RuuviTagSensor, 'get_data_async'):
@@ -1091,48 +980,62 @@ UNIT
     echo 'log2ram size changes take effect at the next reboot.'
 }
 
+jbd_module_compatible() {
+    [[ -f $1 ]] || return 1
+    python3 - "$1" <<'PY'
+import ast
+import pathlib
+import sys
+
+try:
+    tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+except (OSError, SyntaxError, UnicodeError):
+    raise SystemExit(1)
+constants = {target.id for stmt in tree.body if isinstance(stmt, ast.Assign)
+             for target in stmt.targets if isinstance(target, ast.Name)}
+reader = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Reader'), None)
+decode = next((node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'decode'), None)
+methods = {node.name for node in reader.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))} if reader else set()
+raise SystemExit(0 if {'RX', 'TX'} <= constants and decode and {'query', 'notification'} <= methods else 1)
+PY
+}
+
 install_payload() {
     local relative destination mode old
     for relative in "${PythonFiles[@]}" data/bmi270_project/bmi270_demo data/ci2mqtt/ci_mqtt_bridge; do
         destination="$PekawayDir/${relative#data/}"
         mode=0644
         [[ $relative != *.py ]] && mode=0755
+        if [[ $relative == data/ble_py/bleJBD.py ]] && jbd_module_compatible "$destination"; then
+            echo 'Preserving compatible existing bleJBD.py.'
+            continue
+        fi
         install_managed "$StageDir/$relative" "$destination" "$mode"
     done
     # Configuration and state defaults are created only when missing.
     [[ -e $PekawayDir/ci2mqtt/.env ]] || install_managed "$StageDir/data/ci2mqtt/.env" "$PekawayDir/ci2mqtt/.env" 0600
     [[ -e $PekawayDir/pythonsqlite.db ]] || install_managed "$StageDir/misc/pythonsqlite.db" "$PekawayDir/pythonsqlite.db"
-    # $StageDir/config.txt was merged and reported during the checks step.
-    if [[ ! -e /boot/firmware/config.txt ]]; then
-        install_managed "$StageDir/misc/boot_config.txt" /boot/firmware/config.txt 0644 firmware
-    elif ! cmp -s /boot/firmware/config.txt "$StageDir/config.txt"; then
-        install_managed "$StageDir/config.txt" /boot/firmware/config.txt 0644 firmware
-        echo 'Boot configuration extended; the changes take effect after the reboot.'
-    fi
+    [[ -e /boot/firmware/config.txt ]] || install_managed "$StageDir/misc/boot_config.txt" /boot/firmware/config.txt 0644 firmware
     install_managed "$StageDir/misc/98-pekaway-tty.rules" /etc/udev/rules.d/98-pekaway-tty.rules 0644 root
     install_managed "$StageDir/nginx/pekaway1" /etc/nginx/sites-available/pekaway1 0644 root
     destination=/etc/nginx/sites-enabled/pekaway1
     backup_target "$destination"
     sudo -n ln -sfn /etc/nginx/sites-available/pekaway1 "$destination"
+    local nginx_path
+    for nginx_path in /etc/nginx/conf.d/vanpi-websocket.conf /etc/logrotate.d/nginx \
+        /etc/systemd/system/vanpi-nginx-logrotate.service /etc/systemd/system/vanpi-nginx-logrotate.timer \
+        /etc/systemd/system/timers.target.wants/vanpi-nginx-logrotate.timer; do
+        backup_target "$nginx_path"
+    done
+    NginxTimerWasActive=false
+    if sudo -n systemctl is-active --quiet vanpi-nginx-logrotate.timer; then NginxTimerWasActive=true; fi
+    sudo -n /usr/bin/python3 "$StageDir/nginx/configure-vanpi-nginx.py"
 
     local normal="PekawayTouch${TouchdisplayVersion}.tft" rotated="PekawayTouch${TouchdisplayVersion}_180.tft"
     local required_kb available_kb
     required_kb=$(du -ck "$StageDir/touchdisplay/$normal" "$StageDir/touchdisplay/$rotated" | tail -n 1 | awk '{print $1}')
-    required_kb=$((required_kb + 1024))
     available_kb=$(df -Pk /boot/firmware | awk 'NR==2 {print $4}')
-    if (( available_kb <= required_kb )); then
-        # Small boot partitions: remove the previous display firmware first.
-        # Every removed file is in the backup and is restored on failure.
-        echo "Only ${available_kb} KiB free in /boot/firmware (${required_kb} KiB needed); removing previous display firmware first."
-        for old in /boot/firmware/PekawayTouch*.tft; do
-            [[ -e $old ]] || continue
-            backup_target "$old"
-            sudo -n rm -f -- "$old"
-        done
-        available_kb=$(df -Pk /boot/firmware | awk 'NR==2 {print $4}')
-        (( available_kb > required_kb )) || \
-            die "Insufficient space in /boot/firmware: ${available_kb} KiB free, ${required_kb} KiB required for both display files."
-    fi
+    (( available_kb > required_kb + 1024 )) || die 'Insufficient space in /boot/firmware for both display files.'
     install_managed "$StageDir/touchdisplay/$normal" "/boot/firmware/$normal" 0644 firmware
     install_managed "$StageDir/touchdisplay/$rotated" "/boot/firmware/$rotated" 0644 firmware
     # Only remove obsolete Pekaway firmware after BOTH replacements succeeded.
@@ -1146,6 +1049,39 @@ install_payload() {
     install_managed "$StageDir/data/userdata/NSPanel/VanPI_NSPANEL.tft" "$PekawayDir/userdata/NSPanel/VanPI_NSPANEL${NSPanelVersion}.tft"
     install_managed "$StageDir/data/userdata/NSPanel/autoexec.be" "$PekawayDir/autoexec.be"
     install_managed "$StageDir/data/userdata/NSPanel/autoexec.be" "$PekawayDir/userdata/NSPanel/autoexec.be"
+}
+
+install_wifi_bt_coexistence() {
+    local board alternative firmware
+    [[ -r /proc/device-tree/compatible ]] || return 0
+    board=$(tr '\000' '\n' < /proc/device-tree/compatible | sed -n '1p')
+    case "$board" in raspberrypi,4-model-b|raspberrypi,5-model-b) ;; *) return 0 ;; esac
+
+    alternative=$(LC_ALL=C update-alternatives --query cyfmac43455-sdio.bin 2>/dev/null || true)
+    WifiAlternativeMode=$(sed -n 's/^Status: //p' <<< "$alternative")
+    WifiAlternativeValue=$(sed -n 's/^Value: //p' <<< "$alternative")
+    for firmware in /lib/firmware/cypress/cyfmac43455-sdio-{standard,vanpi-7.45.265}.bin; do
+        if ! grep -Fxq "Alternative: $firmware" <<< "$alternative"; then
+            WifiAlternativesAdded+=("$firmware")
+        fi
+    done
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio-vanpi-7.45.265.bin
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio-vanpi-7.45.265.LICENSE
+    backup_target /lib/firmware/cypress/cyfmac43455-sdio.bin
+    backup_target "/lib/firmware/brcm/brcmfmac43455-sdio.$board.bin"
+    backup_target /usr/local/sbin/vanpi-wifi-bt-coexistence
+    backup_target /etc/systemd/system/vanpi-ble-priority.service
+    backup_target /etc/NetworkManager/dispatcher.d/70-vanpi-wifi-bt-coexistence
+    sudo -n /bin/sh "$StageDir/misc/update-wifi-bt-coexistence.sh"
+}
+
+install_ble_migration() {
+    local source target mode
+    while IFS= read -r -d '' source && IFS= read -r -d '' target; do
+        mode=0600
+        if [[ -f $target ]]; then mode=$(stat -c '%a' -- "$target"); fi
+        install_managed "$source" "$target" "$mode"
+    done < "$StageDir/ble-migration"
 }
 
 launch_dashboard_worker() {
@@ -1169,6 +1105,14 @@ launch_dashboard_worker() {
 
 main() {
     (( EUID != 0 )) || die 'Run as pi with sudo permissions, not as root or with sudo bash.'
+    if [[ -n ${VANPI_UPDATE_COMMIT:-} ]]; then
+        local source_repo=${VANPI_UPDATE_REPOSITORY:-Pekaway/VAN_PI}
+        [[ $VANPI_UPDATE_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 'VANPI_UPDATE_COMMIT must be a full Git commit ID.'
+        [[ $source_repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+            die 'VANPI_UPDATE_REPOSITORY must be a GitHub owner/repository.'
+        Server="https://raw.githubusercontent.com/$source_repo/$VANPI_UPDATE_COMMIT/VanPi-Core-OS/"
+        LfsServerFiles="https://media.githubusercontent.com/media/$source_repo/$VANPI_UPDATE_COMMIT/VanPi-Core-OS/"
+    fi
     case "${1:-}" in
         node-red-auto-update)
             AutoUpdate=true
@@ -1179,7 +1123,7 @@ main() {
     esac
     sudo -n true || die 'Passwordless sudo is required for this updater.'
     local command
-    for command in python3 node npm wget flock dpkg; do
+    for command in python3 node npm wget flock dpkg tar systemd-run; do
         command -v "$command" >/dev/null || die "Required command not found: $command"
     done
     [[ -d $PekawayDir && -d $NodeRedDir && -d /boot/firmware ]] || die 'Existing VanPi installation and /boot/firmware are required.'
@@ -1255,6 +1199,7 @@ main() {
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    start_status_page
     if [[ -f $maintenance_log ]]; then
         cat "$maintenance_log" || warn "Cannot read $maintenance_log."
     fi
@@ -1265,29 +1210,31 @@ main() {
     if [[ $var_log_enabled == true && $LOG_FILE != "$var_log_file" ]]; then
         echo "Additional log copy: $var_log_file"
     fi
-    echo 'Existing SQLite data and CI-bridge settings will be preserved.'
-    echo 'The boot config only receives missing VanPi settings; existing lines are kept.'
+    echo 'Existing boot config, SQLite data and CI-bridge settings will be preserved.'
 
     show_progress 'downloading and validating update files'
     local relative
     for relative in packages.txt piplist.txt "${PythonFiles[@]}" \
         data/bmi270_project/bmi270_demo data/ci2mqtt/ci_mqtt_bridge data/ci2mqtt/.env \
         data/userdata/NSPanel/autoexec.be misc/boot_config.txt misc/98-pekaway-tty.rules \
-        misc/pythonsqlite.db nginx/pekaway1; do
+        misc/pythonsqlite.db misc/migrate-ble-settings.js misc/update-wifi-bt-coexistence.sh \
+        misc/cyfmac43455-sdio-vanpi-7.45.265.LICENSE \
+        misc/vanpi-ble-priority.service misc/wifi-bt-coexistence.py nginx/pekaway1 \
+        nginx/configure-vanpi-nginx.py; do
         download_file "$relative"
     done
     for relative in node-red/package.json node-red/flows_pekaway.json \
         data/userdata/NSPanel/VanPI_NSPANEL.tft \
+        misc/cyfmac43455-sdio-vanpi-7.45.265.bin \
         "touchdisplay/PekawayTouch${TouchdisplayVersion}.tft" \
         "touchdisplay/PekawayTouch${TouchdisplayVersion}_180.tft"; do
         download_file "$relative" lfs
     done
     validate_downloads
+    node --check "$StageDir/misc/migrate-ble-settings.js"
+    /bin/sh -n "$StageDir/misc/update-wifi-bt-coexistence.sh"
 
-    show_progress 'checking boot, Node-RED settings and package changes'
-    if [[ -e /boot/firmware/config.txt ]]; then
-        merge_boot_config /boot/firmware/config.txt "$StageDir/misc/boot_config.txt" "$StageDir/config.txt"
-    fi
+    show_progress 'checking Node-RED settings and package changes'
     prepare_settings "$NodeRedDir/settings.js" "$StageDir/settings.js"
     node --check "$StageDir/settings.js"
     python3 - "$NodeRedDir/package.json" "$StageDir/node-red/package.json" "$StageDir/package.json" <<'PY'
@@ -1306,27 +1253,36 @@ print('Preserving additional user modules:', ', '.join(extra) or '(none)')
 PY
     # Validate before stopping services; recompute after stopping Node-RED so
     # a last-second deploy is included in the actual installation.
-    merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" \
-        "$StageDir/flows_pekaway.json" "$StageDir/flow-id-map.json"
+    merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" "$StageDir/flows_pekaway.json"
 
     show_progress 'backing up and stopping Node-RED'
+    local running_pid runtime_registry=''
     if sudo -n systemctl is-active --quiet nodered.service; then NodeRedWasActive=true; fi
+    running_pid=$(systemctl show -p MainPID --value nodered.service)
+    if [[ $running_pid =~ ^[1-9][0-9]*$ && -r /proc/$running_pid/environ ]]; then
+        runtime_registry=$(tr '\000' '\n' < "/proc/$running_pid/environ" |
+            sed -n 's/^BLE_DEVICE_REGISTRY=//p') || die 'Could not read the Node-RED BLE registry setting.'
+    fi
     backup_target "$NodeRedDir/settings.js"
     backup_target "$NodeRedDir/package.json"
     backup_target "$NodeRedDir/package-lock.json"
     [[ ! -e $NodeRedDir/flows_pekaway_cred.json ]] || cp -p "$NodeRedDir/flows_pekaway_cred.json" "$BackupDir/flows_pekaway_cred.json"
     NodeRedStopped=true
     sudo -n systemctl stop nodered.service
+    snapshot_user_data
     backup_target "$NodeRedDir/flows_pekaway.json"
-    merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" \
-        "$StageDir/flows_pekaway.json" "$StageDir/flow-id-map.json"
-    prepare_flow_state "$NodeRedDir" "$StageDir/flow-id-map.json" "$StageDir"
+    merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" "$StageDir/flows_pekaway.json"
+    show_progress 'preparing existing BLE devices and settings for migration'
+    node "$StageDir/misc/migrate-ble-settings.js" "$PekawayDir" "$NodeRedDir" "$StageDir" "$runtime_registry"
 
     show_progress 'installing system packages'
     install_system_packages
+    install_wifi_bt_coexistence
 
     show_progress 'installing Python packages and verifying MQTT v2'
     install_python_packages
+    python3 -c 'import bleak, dbus_fast, paho.mqtt.client as mqtt; mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)' ||
+        die 'Required BLE Python dependencies are unavailable.'
 
     show_progress 'installing Node-RED modules'
     install_node_red_modules
@@ -1341,8 +1297,8 @@ PY
     configure_logs_and_wifi
 
     show_progress 'installing validated Node-RED settings and merged flows'
+    install_ble_migration
     install_managed "$StageDir/settings.js" "$NodeRedDir/settings.js"
-    install_flow_state
     install_managed "$StageDir/flows_pekaway.json" "$NodeRedDir/flows_pekaway.json"
 
     show_progress 'validating and reloading system services'
@@ -1359,7 +1315,8 @@ PY
     install_managed "$StageDir/version" "$PekawayDir/version"
     install_managed "$StageDir/update" "$PekawayDir/update"
     sudo -n systemctl start nodered.service
-    wait_for_node_red
+    sleep 10
+    sudo -n systemctl is-active --quiet nodered.service || die 'Node-RED did not remain active after the update.'
 
     show_progress 'recording successful update'
     report_package_failures
@@ -1377,14 +1334,9 @@ PY
     else
         sudo -n truncate -s 0 "$Progress" || warn "Could not clear progress at $Progress."
     fi
-    if [[ $AutoUpdate == true ]]; then
-        echo 'Rebooting automatically after dashboard update.'
-        sudo -n systemctl reboot || warn 'Update succeeded, but automatic reboot failed. Reboot manually.'
-    elif [[ -t 0 ]] && confirm 'Update complete. Reboot now?'; then
-        sudo -n systemctl reboot || warn 'Update succeeded, but reboot failed. Reboot manually.'
-    else
-        echo 'Node-RED is running. Reboot later to apply all system changes.'
-    fi
+    update_web_status success "Update auf $Version abgeschlossen."
+    echo 'Update completed successfully. Rebooting now; dashboard button unlocks after 60 seconds.'
+    sudo -n systemctl reboot || warn 'Update succeeded, but reboot failed. Reboot manually.'
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

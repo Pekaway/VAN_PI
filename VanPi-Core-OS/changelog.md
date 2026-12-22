@@ -1,43 +1,82 @@
-# Update 2.1.2 (Nov 2026)
-- Reworked Autoterm 2D/4D control and dashboards
-  - Improved temperature control and heating pause when the target is reached
-  - Added Twin Boost Start for dual-heater operation
-  - Added automatic burn-off based on operating hours and improved full-power time tracking
-- Reworked Webasto Air Top Evo W-Bus control
-  - Added dedicated heating, ventilation and timer controls
-  - Improved operating-state, diagnostic and command feedback on the dashboard and touch display
-  - Added manual fault-memory reading and confirmed clearing with read-back verification
-- Added Pekaway Power Unit ULTRA integration
-  - Battery, solar, shore power, alternator and inverter status and controls
-  - BLE device search, bridge control and configurable autostart
-  - Power history and persistent daily energy balances
-  - Added touch-display and app API support
-  - Disabling Power Unit now stops its bridge and scan; enabling it respects the autostart setting
-- Added Airpathsolutions Air Splitter control
-  - Percentage setpoint, configurable presets and electrical setpoint read-back
-  - Dashboard, touch-display and app API integration
-- Reworked digital input configuration
-  - Added short/long-press dual mode
-  - Added RGBW, heater, boiler automatic-mode and Power Unit inverter actions
-  - Reduced the MCP23017 input polling interval
-- Reworked vehicle orientation and leveling
-  - Added vehicle dimensions and leveling-ramp height configuration
-  - Added height differences and leveling recommendations in centimetres
-  - Reworked calibration and filtering; fixed BMI270 sensor initialization
-- Updated touch-display integration for display version 2.1.0
-  - Added automatic firmware update and 0/180-degree orientation support
-  - Added UART detection for ttyAMA0 and ttyS0
-  - Improved clock synchronization with NTP priority and offline display-time handling
-  - Added a configurable User Data example in the Example functions flow
-- Improved USB serial initialization, readiness checks and reconnect handling
-- Extended app/API data for new devices, Ruuvi humidity and vehicle leveling
-- Added JSON POST endpoints for Power Unit, Webasto and Air Splitter control through the LTE bridge
-- Improved Ruuvi BLE timeout handling and clean scanner shutdown
-- Updated ADC access for ADS1x15 library compatibility and increased wireless-shunt polling frequency
-- Fixed device visibility, boiler heater-shutdown routing and custom relay reporting
-- Changed default gamma value for dimmers from 2.2 to 1.8
+# VAN PI OS 2.1.3 – Changelog
 
-# Update 2.1.0 (10 July 2026)
+Stand 3. Dezember 2026. Referenzsystem ist der Pi 5 unter `192.168.1.50`.
+
+## Autoterm-Heizung
+
+- Fehlermeldungen der Heizung werden angezeigt. Der Flow sendet bei einer solchen Meldung keinen zusätzlichen Sofort-Stopp. Die Heizung steuert den Fehlerstopp und Nachlauf selbst.
+- Eine optionale Einstellung lässt die Regelung bei fehlenden Antworten weiterlaufen. Sie ist für den Notbetrieb und für Geräte mit Kommunikationsproblemen vorgesehen. Gemeldete Gerätefehler bleiben sichtbar.
+- Verzögerte Status- und Leistungsantworten werden berücksichtigt. Abfragen und Befehle erhalten Zeit für eine Rückmeldung oder Wiederholung.
+- Bei einem Node-RED-Neustart innerhalb desselben Systemstarts erkennt der Flow die laufende Heizsitzung anhand der Linux-Boot-ID und übernimmt sie ohne Stoppbefehl.
+- Autoterm-Fehler können auch in der App und am Touchdisplay quittiert werden. Die Quittierung startet die Heizung nicht selbst.
+- Wenn Boiler Control den Heizstart sperrt, meldet Autoterm die Ursache in der Anzeige.
+
+## Bluetooth und Sensoren
+
+- Registrierte GoveeLife-Sensoren liefern Temperatur, Feuchte und Batteriestand über den zentralen BLE-Scan.
+
+- Ein zentraler BLE-Scan erfasst die Funkpakete von RuuviTag, Mopeka, Victron BLE, GOK Senso4s und Liontron EKOcast und liefert sie per MQTT an Node-RED. Geräte mit aktiver BLE-Verbindung behalten passende Reader.
+- Unter **Bluetooth → Bluetooth-Geräte** lassen sich unterstützte Geräte aus demselben Scan finden, benennen, hinzufügen und entfernen. Geräte mit aktiver BLE-Verbindung sind gekennzeichnet. Die Liste zeigt Signalstärke und letzten Empfang. Bei Victron BLE lässt sich der Schlüssel beim Hinzufügen oder später hinterlegen.
+- RuuviTags und Mopeka werden direkt in Node-RED ausgewertet. Die App kann mehr als drei RuuviTags anzeigen. Am Display stehen drei Plätze zur Verfügung. Mopeka zeigt zuerst Millimeter und mit ausgewähltem Flaschentyp zusätzlich den Prozentwert. Letzte Messwerte und ihr Empfangszeitpunkt bleiben bei Offline-Status sichtbar.
+- Mehrere JBD- bzw. Supervolt/Flybat-Batterien werden unterstützt. Die Übersicht zeigt aggregierte Werte und die Einzelansicht zeigt jede Batterie separat. Bei verzögerter erster Antwort wartet der Reader auf weitere Rückmeldungen, bevor er den Versuch beendet.
+- Pekaway-MPPT- und JBD-/Supervolt-Reader bauen ihre BLE-Verbindungen nacheinander auf. Jeder Reader wartet nach dem gezielten Disconnect fünf Sekunden. Anschließende Messabfragen laufen unabhängig.
+- Liontron EKOcast hat einen eigenen Decoder für die BLE-Funkpakete. Dafür ist keine aktive Verbindung erforderlich. Die Anzeige unter dem Hersteller Liontron ist vorbereitet. Der Test mit einer echten Liontron-Batterie steht aus.
+- Für viele gleichzeitig aktive BLE-Verbindungen wird ein separater BLE-Stick empfohlen. Wenn WLAN nicht gebraucht wird, kann es zur Entlastung des integrierten Funkmoduls ausgeschaltet werden.
+
+## Solar und Energie
+
+- Mehrere Pekaway-MPPTs werden parallel unterstützt. Die Info-Seite fasst Leistung, Batterieströme und Tageserträge zusammen. Die Einzelansicht zeigt Messwerte, Ladephase und letzten Empfang pro Regler.
+- Victron BLE und VE.Direct liefern normalisierte MQTT-Daten für Solarregler, Shunts, Ladegeräte, Ladebooster und Wechselrichter. Geräte werden über ihre Seriennummer zusammengeführt, sofern diese verfügbar ist. Die Solarübersicht kann mehrere Hersteller zusammenrechnen.
+- Victron-Ladegeräte lassen sich der Aufbau- oder Starterbatterie zuordnen. Das Touchdisplay zeigt die AC-Ladeleistung der Aufbaubatterie an.
+- Die Solarüberschussregelung berücksichtigt Solarregler aller Hersteller. Mit einer PV-Spannungsschwelle von `0 V` verwendet sie die Ladephase, etwa bei Victron BLE ohne PV-Spannung. Ein- und Ausschaltwert für den Ladezustand lassen sich getrennt einstellen. Nach drei Minuten ohne aktuelle Daten schaltet die Regelung den Ausgang aus.
+- Die Power Unit wird über Bluetooth hinzugefügt und standardmäßig automatisch verbunden. Ihr Dashboard zeigt Status, Einstellungen und Leistungsverläufe. Bei aktiver Power Unit hat deren Batteriestatus Vorrang. Für Victron-BLE-Wechselrichter lässt sich ein bestehendes Relais als Schaltkontakt zuordnen.
+
+## Pekaway-Shunt
+
+- Der Pekaway-WLAN-Shunt (500 A) hat eine eigene Einstellung und liefert seine Daten per MQTT. Bei passenden Messwerten aktiviert sich die Einbindung automatisch. Manuelles Ausschalten bleibt auch bei neuen Paketen wirksam.
+- Der alte Pekaway-BLE-Shunt (200 A) behält seinen separaten Reader und seine eigene Einstellung.
+
+## System und Hardware
+
+- Nach einem Systemneustart werden die gespeicherten Dimmerwerte wiederhergestellt.
+- Die ADC-Auswertung für Core Pro und NTC-10-kΩ-Sensoren verwendet angepasste Stützwerte.
+- Für Pi 4 und Pi 5 ist WLAN-Firmware `7.45.265` festgelegt. Im Normalbetrieb gilt `0x190`. Node-RED aktiviert `0x1f0` beim Aufbau interner BLE-Verbindungen kurzzeitig. Ein Systemdienst stellt den Grundwert auch ohne Abschlussmeldung innerhalb von zwei Minuten wieder her.
+  - Der Updater installiert die geprüfte WLAN-Firmware aus dem Beta-Paket, wenn die passende Version auf dem Pi fehlt. Die Auswahl wird beim Neustart wirksam.
+  - Beim Betrieb mit einem USB-BLE-Stick bleibt es bei `0x190`. Die Erkennung richtet sich nach dem Anschluss des tatsächlich verwendeten Controllers.
+
+## Display und App
+
+- Im Debug-Bereich lässt sich das Display-Update über einen Button auslösen. Das Nextion-Release **2.1.1, Build 3** enthält die normalen und um 180° gedrehten TFT-Dateien sowie die Anzeige der AC-Ladephase auf der Energy-Seite.
+- Die Energy-Anzeige umfasst auch Ladebooster und Wechselrichter.
+- Die App-Übergabe beschreibt Gerätelisten, letzte Empfangszeitpunkte und Messwerte. Die Anzeige von Mopeka und zusätzlichen Victron-Gerätedaten in der App ist als API-Anpassung dokumentiert.
+
+## Update und neues Image
+
+- Bestehende Gerätezuordnungen und Einstellungen werden beim Update in die neue Struktur übernommen. Die benötigten Python-Dateien, Flow-Quellen und Display-Dateien sind in der [Update-Übergabe](BLE_publish_Manager/README.md#übergabe-für-das-update-skript-und-den-pi-5) aufgeführt.
+- Für neue Images werden MQTT-Laufzeitdaten, System- und Dienstlogs sowie gespeicherte Testdaten und Testeinstellungen vor dem Packen bereinigt.
+
+#Update 2.1.1 beta (Oct 2026)
+- reworked Autoterm 2D/4D
+    - improved heater control in temperature mode
+    - added automatic burn-off mode with timer based on operating hours
+    - added Twin Boost Start
+    - added heating pause when target temperature is reached
+- added Autoterm 5D template
+- reworked Inputs
+    - added RGBW Control
+    - added Power Unit Control
+    - added Heater Control
+    - added Dual Mode (Short/Long Press)
+- added Power Unit ULTRA
+- added Air Path Solutions Control
+- added Webasto Air Heater
+- fixed an issue with showing/hiding Timberline in Heater
+- fixed an issue with showing/hiding Dometic RC10 in Devices
+- new Display Version 2.1.0
+- added automatic Display Update and Rotation functions (Debug/Display)
+- fixed Core Pro Position Sensor BMI270
+
+# Update 2.1.0 (June 2026)
 - reworked the VE.direct flow
     - supports usage of multiple MPPTs simultanously
     - delivers more data values from the shunt
@@ -63,6 +102,7 @@
     - If "N/A" comes in (less than 6 times), the newest valid value will be kept
 - changed functions for temp automations, so that also In-Out-X Relays can be configured properly
 - changed functions to read stored timestamps from LTE bridge update more defensively to prevent function errrors
+
 
 # Update 2.0.10 (02. June 2026)
 - changed Dimmy and DimmyPro sampling frequency from 200 to 800
@@ -102,6 +142,7 @@
     - introduced a re-init of the wifi AP if bridge is lost
 - added new functions to overwrite ADC level values with temp values using 10k NTC temp sensors
     - added new 10k NTC temp sensors to be used as values for boiler, temp automations, inside/ambient temp sensor and heaters
+
 
 # Update 2.0.8 (26. Aug. 2025)
 - added functions to support a seperate scheduler for Truma CI water
@@ -251,8 +292,8 @@
     - will show/hide wired shunt (under Wireless > Shunt)
     - rewrote flow/nodes that retrieve data from the wired shunt
     - option to read water levels every second will not work on older relayboard!
-- new BETA(!) support for RPI5 
-    - udev rules have been expanded 
+- new BETA(!) support for RPI5
+    - udev rules have been expanded
     - Zigbee and GPS are switched (USB Port numbers) on RPI5!
         - Zigbee is now available on USB1 and GPS on USB2 (only RPI5!)
         - RPI4 is still GPS on USB1 and Zigbee on USB2
@@ -260,9 +301,9 @@
     - added new global variable 'cpumodel' to check if we have RPI4 or RPI5
     - setting of GPIOs when waterlevels are initialised now uses 'pinctrl' instead of 'raspi-gpio'
         - only on RPI5 and only on the newer Core board, older ones still use the jumpers
-    - enabled uart0 on RPI5 for the touchdisplay and added a new connection for ttyAMA0, to have the uart available. 
+    - enabled uart0 on RPI5 for the touchdisplay and added a new connection for ttyAMA0, to have the uart available.
         - RPI4 uses ttyS0, RPI5 uses ttyAMA0
-        - depending on the RPI model used, one of the ports will therefore always report that it can't connect 
+        - depending on the RPI model used, one of the ports will therefore always report that it can't connect
 - when using dimmers on the functions for 'alloff' and 'selected alloff' (digital inputs), they will now dim down to 0 instead of just shutting down
     - only works on dimming down, not when triggering the 'dim back up' function
 - digital inputs set to dimmers will now only dim (long push) to a minimum level of 5% instead of 0%
@@ -271,7 +312,7 @@
     - values are only saved when using short pushes on the digital inputs, not when dimming down from dashboard/touchdisplay/app
 - boiler functions got a slight rework:
     - boiler settings have been moved to Config > Boiler Control
-    - dropdowns do now show the names for relays etc. 
+    - dropdowns do now show the names for relays etc.
     - added a function to set a water level, so that the boiler is only triggered if the water level is above a set threshhold (optional)
     - an error from a tempsensor will turn off the boiler (when auto temp control enabled) and also the auto temp control settings!
 - fixed the initialization of inputs 7 & 8 on boot
@@ -468,7 +509,7 @@ ________________________________________________________________________________
 - added dimmytemp sensor data to http endpoint /temp (only when set to active in config)
 - reworked the function that generates the default wifi ssid to be a bit more randomized
 - reworked the function to reset the wifi to use the same process that generates the default wifi ssid
-- reworked the update function 
+- reworked the update function
     > it will now download a script from the Pekaway servers and execute to keep it seperated from Node-RED
     > the script can be found at git.pekaway.de
 - fixed error that sometimes displayed ble-bms info in textfield for "currently set battery" (config)
@@ -490,7 +531,7 @@ ________________________________________________________________________________
 - added function to turn off BLE Bat/BMS if not reachable
     > will turn off after 6 failed attempts, then try again after 1 hour (can be turned on again by setting the MAC-adress in the config settings)
     > info: if BLE cannot establish a connection, it will kick out Wifi-clients and block new wifi connections as long as the BLE-requests is running
-- prepared flows to use a custom cloud mqtt server (see the flow "MQTT API" at the bottom) 
+- prepared flows to use a custom cloud mqtt server (see the flow "MQTT API" at the bottom)
 - added Autoterm 4D to the list of supported heaters (not all status info is delivered via the protocol though)
 - added a one-time runtimer to the heater controls >> Start the heater, set the timer, heater will stop when time is over
 - changed some settings in the "Chinese Diesel Heater" flow, it now works properly with both types of USB-connectors
@@ -622,7 +663,7 @@ ________________________________________________________________________________
 - DALY MONIT Issuse solved
 - name PKW Shunt to VANPI SHUNT
 
-# Update 0.9.0 
+# Update 0.9.0
 - Display Version 0.6b - improved communication
 - Heater hysteresis is working
 - added reset waterlevel calibration
@@ -679,8 +720,8 @@ ________________________________________________________________________________
 - remove new version from PID Controll Autoterm
 - add connection flow for all serial/bluetooth connections
 - add rules for portbinding serialconnections
-- remove usb serial swap 
-- 
+- remove usb serial swap
+-
 
 # Update 0.7.4
 - improved PID Controll Autoterm
@@ -710,7 +751,7 @@ ________________________________________________________________________________
 
 
 # Update 0.7.0
-- webasto flow improvements 
+- webasto flow improvements
 - autoterm improvements
 - SET PARITY WEBASTO not fixed
 - display switch error fix
@@ -739,7 +780,7 @@ image 0.6.7
 - added delay before restarting hostapd and dnsmasq when switching between Access Point modes
 - change Heater flow - each heater has now one flow
 - relayorder issue solved
-- usb swap detection 
+- usb swap detection
 
 
 image 0.6.6
@@ -750,7 +791,7 @@ image 0.6.6
 - load shunt config after start
 - add Monitor Tab for Battery and Temperatur
 - reload old relay status after reboot
-- remove network time snyc -> time from display or realtime clock 
+- remove network time snyc -> time from display or realtime clock
       ->sudo systemctl stop systemd-timesyncd
       ->sudo systemctl disable systemd-timesyncd
 - add telegram bot flow

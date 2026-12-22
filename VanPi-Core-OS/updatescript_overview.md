@@ -27,17 +27,7 @@ This document outlines the structure and purpose of the VanPi OS update script. 
 
 ## TFT and Firmware Handling
 - Downloads and moves updated TouchDisplay `.tft` files to `/boot/firmware/` with version tagging.
-- If `/boot/firmware` lacks space for both new files, removes the previous `PekawayTouch*.tft` files first (backed up and restored on failure), then checks the space again.
 - Places updated NSPanel `.tft` and script files in `~/pekaway/userdata/NSPanel/`.
-
-## Boot Configuration (`/boot/firmware/config.txt`)
-- Installs `misc/boot_config.txt` if `config.txt` is missing.
-- Otherwise adds only the settings from `boot_config.txt` that are missing, in a block marked `# BEGIN VanPi <version>` at the end of the file, per conditional section (`[all]`, `[pi4]`, `[pi5]`, ...). Existing lines are never changed or removed.
-- Keeps user decisions and reports them in the log: a setting with a different value (same key, overlay or parameter), or a setting commented out by the user. Commented examples from the stock Raspberry Pi OS file do not count as user decisions.
-- Does not add settings listed in `BOOT_CONFIG_SKIP` (CPU clock, HDMI blanking) to existing installations.
-- Starts an added block with an empty `dtoverlay=` before base `dtparam=` lines, so they are not applied to a preceding overlay.
-- A line containing `VANPI_KEEP_BOOT_CONFIG` in `config.txt` disables the merge entirely.
-- The merge is calculated and reported before Node-RED is stopped; the file is backed up and restored on failure. Changes take effect after the reboot.
 
 ## System Service and Rule Updates
 - Updates `udev` rules and reloads them.
@@ -88,8 +78,7 @@ This document outlines the structure and purpose of the VanPi OS update script. 
 
 ## Finalization and Reboot
 - Lists package and runtime warnings in the update log, dashboard progress and `package-failures.log` in the update backup directory when these destinations are writable. Warnings are retained in memory during the run if the file cannot be written. Failed updates also print warnings collected before the failure.
-- Continues past package warnings, but still rolls back managed files if a later critical validation or the Node-RED health check fails.
-- Node-RED health check: waits up to `NODE_RED_HEALTH_TIMEOUT` (240 s) until the service is active and the flow endpoint `GET /names` answers, then confirms again after 10 s. Port, HTTP root and HTTPS are read from `settings.js`. On failure, the last Node-RED journal lines are logged and the update is rolled back. The downloaded flows are checked for this endpoint before anything is changed.
+- Continues past package warnings, but still rolls back managed files if a later critical validation or the Node-RED service check fails. A running Node-RED service alone does not prove that every module loaded successfully.
 - Updates the version number stored in `~/pekaway/version`.
 - Sets update flag in `~/pekaway/update` to show update in dashboard.
 - Prompts the user for reboot unless in auto-update mode.

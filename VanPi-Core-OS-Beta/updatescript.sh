@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 umask 022
 
-Version='b2.1.3'
+Version='v2.1.3'
 NSPanelVersion='0.0.1'
 TouchdisplayVersion='2.1.1'
 Server='https://raw.githubusercontent.com/Pekaway/VAN_PI/main/VanPi-Core-OS-Beta/'
@@ -26,6 +26,7 @@ UpdateComplete=false
 StageDir=''
 BackupDir=''
 LOG_FILE=''
+StatusStarted=false
 NginxTimerWasActive=''
 WifiAlternativeMode=''
 WifiAlternativeValue=''
@@ -85,6 +86,200 @@ write_progress() {
 show_progress() {
     currentStep=$((currentStep + 1))
     write_progress "Step $currentStep/$steps: $1"
+    update_web_status running "$1"
+}
+
+update_web_status() {
+    [[ $StatusStarted == true ]] || return 0
+    python3 "$BackupDir/update-status.py" write "$BackupDir" "$Version" "$currentStep" "$steps" "$1" "$2" ||
+        warn 'Could not refresh the update status page.'
+}
+
+write_status_server() {
+    cat <<'VANPI_STATUS_PY'
+#!/usr/bin/env python3
+"""Serve one update's progress and log independently of Node-RED."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+PAGE = """<!doctype html>
+<html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VAN PI Update</title>
+<style>
+body{margin:0;background:#101918;color:#e4eeeb;font:16px system-ui,sans-serif}
+main{max-width:1000px;margin:40px auto;padding:0 24px}h1{font-size:30px}
+progress{width:100%;height:12px;accent-color:#69d8ad}#status{font-size:20px}
+ol{padding-left:24px;line-height:1.8}pre{background:#07100f;padding:20px;
+height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+a{color:#91e7c4}#dashboard{display:block;width:fit-content;background:#91e7c4;
+color:#07100f;text-decoration:none;padding:14px 22px;border-radius:6px;margin:28px 0}
+[hidden]{display:none!important}.muted{color:#a1b7b0}#dashboard:disabled{opacity:.55;cursor:not-allowed}
+</style><main><h1>VAN PI Update <span id="version"></span></h1>
+<p id="status" role="status">Status wird geladen …</p><progress id="progress" value="0" max="14"></progress>
+<ol id="steps"></ol><p id="connection" class="muted"></p>
+<h2>Protokoll</h2><a href="/log" download="vanpi-update.log">Logdatei herunterladen</a>
+<pre id="log" tabindex="0"></pre><button id="dashboard" type="button" hidden disabled>Zur&#252;ck zum Node-RED-Dashboard (60 s)</button></main>
+<script>
+const text=(id,value)=>document.getElementById(id).textContent=value;
+let rebootTimer=null,dashboardTarget='';
+function startDashboardCountdown(rebootAt){
+ const button=document.getElementById('dashboard');
+ if(rebootTimer)return;
+ const tick=()=>{
+  const remaining=Math.max(0,Math.ceil(rebootAt-Date.now()/1000));
+  button.textContent=remaining?`Zurück zum Node-RED-Dashboard (${remaining} s)`:'Zurück zum Node-RED-Dashboard';
+  button.disabled=remaining>0;
+  if(remaining===0)clearInterval(rebootTimer);
+ };
+ button.onclick=()=>{if(!button.disabled)location.assign(dashboardTarget);};
+ tick();rebootTimer=setInterval(tick,250);
+}
+async function poll(){
+ try{
+  const response=await fetch('/api/status',{cache:'no-store'});
+  if(!response.ok)throw Error();
+  const state=await response.json();
+  text('version',state.version);text('status',state.message);
+  const bar=document.getElementById('progress');bar.max=state.total;bar.value=state.step;
+  document.getElementById('steps').replaceChildren(...state.history.map(step=>{
+   const item=document.createElement('li');item.textContent=step;return item;
+  }));
+  const log=document.getElementById('log'),bottom=log.scrollHeight-log.scrollTop-log.clientHeight<50;
+  log.textContent=state.log;if(bottom)log.scrollTop=log.scrollHeight;
+  text('connection',state.result==='running'?'Wird alle zwei Sekunden aktualisiert.':
+   state.result==='success'?'Update abgeschlossen. Automatischer Neustart läuft.':'Details stehen im Protokoll.');
+  const link=document.getElementById('dashboard');link.hidden=state.result!=='success';
+  const target=new URL(location.href);target.port='1880';target.pathname='/ui';target.search='';target.hash='';
+  dashboardTarget=target.href;if(state.result==='success')startDashboardCountdown(state.reboot_at);
+ }catch{ text('connection','Verbindung unterbrochen. Der Status wird erneut abgefragt.'); }
+ setTimeout(poll,2000);
+}poll();
+</script></html>"""
+
+
+def write_state(directory, version, step, total, result, message):
+    state_file = directory / "status.json"
+    previous = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    history = previous.get("history", [])
+    if result == "running" and step > previous.get("step", 0):
+        history.append(message)
+    state = dict(version=version, step=step, total=total, result=result,
+                 message=message, history=history, updated=time.time())
+    if result == "success":
+        state["reboot_at"] = time.time() + 60
+    temporary = directory / "status.json.tmp"
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    temporary.replace(state_file)
+
+
+def serve(directory, port):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            route = self.path.split("?", 1)[0]
+            if route == "/":
+                data, kind = PAGE.encode("utf-8"), "text/html; charset=utf-8"
+            elif route == "/api/status":
+                state = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+                with (directory / "update.log").open("rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 131072))
+                    state["log"] = log.read().decode("utf-8", errors="replace")
+                data, kind = json.dumps(state).encode(), "application/json; charset=utf-8"
+            elif route == "/log":
+                with (directory / "update.log").open("rb") as log:
+                    length = os.fstat(log.fileno()).st_size
+                    self.headers_for("text/plain; charset=utf-8", length)
+                    # Bound the response to the size advertised while the log grows.
+                    while length:
+                        chunk = log.read(min(length, 65536))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        length -= len(chunk)
+                return
+            else:
+                self.send_error(404)
+                return
+            self.headers_for(kind, len(data))
+            self.wfile.write(data)
+
+        def headers_for(self, kind, length):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
+        (directory / "status-ready").touch()
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    mode, folder, *arguments = sys.argv[1:]
+    folder = Path(folder)
+    if mode == "write":
+        version, step, total, result, message = arguments
+        write_state(folder, version, int(step), int(total), result, message)
+    elif mode == "serve":
+        serve(folder, int(arguments[0]))
+
+VANPI_STATUS_PY
+}
+
+start_status_page() {
+    write_status_server > "$BackupDir/update-status.py"
+    python3 "$BackupDir/update-status.py" write "$BackupDir" "$Version" 0 "$steps" running 'Update wird vorbereitet'
+    sudo -n systemctl stop vanpi-update-status.service 2>/dev/null || true
+    sudo -n systemctl reset-failed vanpi-update-status.service 2>/dev/null || true
+    sudo -n systemd-run --quiet --collect --unit=vanpi-update-status --property=Type=exec \
+        --property=RuntimeMaxSec=86400 --uid="$(id -u)" --gid="$(id -g)" \
+        /usr/bin/python3 "$BackupDir/update-status.py" serve "$BackupDir" 18833
+    local attempt
+    for attempt in {1..30}; do
+        if [[ -f $BackupDir/status-ready ]]; then
+            StatusStarted=true
+            echo 'Update status is available at http://<Pi-IP>:18833'
+            return 0
+        fi
+        sleep 0.1
+    done
+    die 'Could not start the update status page on port 18833.'
+}
+
+snapshot_user_data() {
+    node - "$NodeRedDir" "$PekawayDir" > "$BackupDir/snapshot-paths" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [userDir, dataDir] = process.argv.slice(2);
+const settings = require(path.join(userDir, 'settings.js'));
+const roots = new Set([userDir, dataDir]);
+for (const store of Object.values(settings.contextStorage || {})) {
+    if (store?.module === 'localfilesystem') {
+        roots.add(path.resolve(path.dirname(userDir), store.config?.dir || userDir, store.config?.base || 'context'));
+    }
+}
+for (const root of roots) {
+    if (fs.existsSync(root)) process.stdout.write(root.replace(/^\//, '') + '\0');
+}
+JS
+    sudo -n tar -C / --exclude='node_modules' --exclude='nrbackups' --exclude='pkwUpdate' \
+        --exclude='.update-*' --exclude='.update.lock' \
+        -czf "$BackupDir/user-data.tar.gz.partial" --null -T "$BackupDir/snapshot-paths"
+    sudo -n tar -tzf "$BackupDir/user-data.tar.gz.partial" >/dev/null
+    sudo -n mv -- "$BackupDir/user-data.tar.gz.partial" "$BackupDir/user-data.tar.gz"
+    echo "User data and Node-RED context saved in $BackupDir/user-data.tar.gz"
 }
 
 log_free_kib() {
@@ -251,6 +446,10 @@ finish() {
         write_progress "Error: update failed; see $LOG_FILE"
         echo 'Package changes may require repair; the OS version has not been advanced.'
         report_package_failures
+        update_web_status error "Update fehlgeschlagen. Die verwalteten Dateien wurden zurückgespielt. Details im Protokoll."
+    fi
+    if [[ $UpdateComplete == true ]]; then
+        update_web_status success "Update auf $Version abgeschlossen."
     fi
     if [[ -n $StageDir && $StageDir == "$PekawayDir"/.update-* && -d $StageDir ]]; then
         rm -rf -- "$StageDir"
@@ -333,6 +532,7 @@ import json
 import pathlib
 import re
 import sys
+import uuid
 
 def load(name):
     nodes = json.loads(pathlib.Path(name).read_text(encoding='utf-8-sig'))
@@ -347,10 +547,8 @@ old, new = load(sys.argv[1]), load(sys.argv[2])
 old_by_id = {n['id']: n for n in old}
 new_by_id = {n['id']: n for n in new}
 core_ids = set(new_by_id)
-image_preparation_tab = 'd1a4ceb114f5619d'
 tabs = {n['id'] for n in old if n.get('type') == 'tab' and
-        n['id'] != image_preparation_tab and
-        (n['id'] not in core_ids or re.search(r'user\s*flow', n.get('label', ''), re.I))}
+        re.search(r'user[\s_-]*flow', n.get('label', ''), re.I)}
 selected = {n['id'] for n in old if n['id'] in tabs or n.get('z') in tabs}
 connection_types = {'mqtt-broker', 'tls-config', 'serial-port', 'zigbee2mqtt-server'}
 
@@ -389,6 +587,41 @@ while pending:
             if child.get('z') == ident and child['id'] not in selected:
                 selected.add(child['id'])
                 pending.append(child['id'])
+
+# Keep customer IDs so their credentials and persisted context stay attached.
+# Move colliding release nodes and their release-side references together.
+aliases = {}
+occupied = set(old_by_id) | core_ids
+for ident in sorted(selected & core_ids):
+    if old_by_id[ident] == new_by_id[ident] or old_by_id[ident].get('type') in connection_types:
+        continue
+    attempt = 0
+    while True:
+        replacement = uuid.uuid5(uuid.NAMESPACE_URL, f'vanpi-release-node:{ident}:{attempt}').hex[:16]
+        # A previous update may already have installed this release-side alias.
+        if replacement not in core_ids and replacement not in selected and (
+                replacement not in occupied or replacement in old_by_id):
+            break
+        attempt += 1
+    aliases[ident] = replacement
+    occupied.add(replacement)
+
+def release_references(value):
+    if isinstance(value, str):
+        if value.startswith('subflow:'):
+            return 'subflow:' + aliases.get(value[8:], value[8:])
+        return aliases.get(value, value)
+    if isinstance(value, list):
+        return [release_references(item) for item in value]
+    if isinstance(value, dict):
+        return {key: release_references(item) for key, item in value.items()}
+    return value
+
+new = [release_references(node) for node in new]
+new_by_id = {node['id']: node for node in new}
+core_ids = set(new_by_id)
+if aliases:
+    print(f'Assigned new release IDs for {len(aliases)} customer node conflicts.')
 
 for ident in selected:
     saved = old_by_id[ident]
@@ -872,6 +1105,14 @@ launch_dashboard_worker() {
 
 main() {
     (( EUID != 0 )) || die 'Run as pi with sudo permissions, not as root or with sudo bash.'
+    if [[ -n ${VANPI_UPDATE_COMMIT:-} ]]; then
+        local source_repo=${VANPI_UPDATE_REPOSITORY:-Pekaway/VAN_PI}
+        [[ $VANPI_UPDATE_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 'VANPI_UPDATE_COMMIT must be a full Git commit ID.'
+        [[ $source_repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+            die 'VANPI_UPDATE_REPOSITORY must be a GitHub owner/repository.'
+        Server="https://raw.githubusercontent.com/$source_repo/$VANPI_UPDATE_COMMIT/VanPi-Core-OS-Beta/"
+        LfsServerFiles="https://media.githubusercontent.com/media/$source_repo/$VANPI_UPDATE_COMMIT/VanPi-Core-OS-Beta/"
+    fi
     case "${1:-}" in
         node-red-auto-update)
             AutoUpdate=true
@@ -882,7 +1123,7 @@ main() {
     esac
     sudo -n true || die 'Passwordless sudo is required for this updater.'
     local command
-    for command in python3 node npm wget flock dpkg; do
+    for command in python3 node npm wget flock dpkg tar systemd-run; do
         command -v "$command" >/dev/null || die "Required command not found: $command"
     done
     [[ -d $PekawayDir && -d $NodeRedDir && -d /boot/firmware ]] || die 'Existing VanPi installation and /boot/firmware are required.'
@@ -958,6 +1199,7 @@ main() {
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    start_status_page
     if [[ -f $maintenance_log ]]; then
         cat "$maintenance_log" || warn "Cannot read $maintenance_log."
     fi
@@ -1027,6 +1269,7 @@ PY
     [[ ! -e $NodeRedDir/flows_pekaway_cred.json ]] || cp -p "$NodeRedDir/flows_pekaway_cred.json" "$BackupDir/flows_pekaway_cred.json"
     NodeRedStopped=true
     sudo -n systemctl stop nodered.service
+    snapshot_user_data
     backup_target "$NodeRedDir/flows_pekaway.json"
     merge_flows "$NodeRedDir/flows_pekaway.json" "$StageDir/node-red/flows_pekaway.json" "$StageDir/flows_pekaway.json"
     show_progress 'preparing existing BLE devices and settings for migration'
@@ -1091,14 +1334,10 @@ PY
     else
         sudo -n truncate -s 0 "$Progress" || warn "Could not clear progress at $Progress."
     fi
-    if [[ $AutoUpdate == true ]]; then
-        echo 'Rebooting automatically after dashboard update.'
-        sudo -n systemctl reboot || warn 'Update succeeded, but automatic reboot failed. Reboot manually.'
-    elif [[ -t 0 ]] && confirm 'Update complete. Reboot now?'; then
-        sudo -n systemctl reboot || warn 'Update succeeded, but reboot failed. Reboot manually.'
-    else
-        echo 'Node-RED is running. Reboot later to apply all system changes.'
-    fi
+    update_web_status success "Update auf $Version abgeschlossen."
+    echo 'Update completed successfully. The system will reboot in 60 seconds.'
+    sudo -n systemd-run --unit=vanpi-update-reboot --on-active=60s /usr/bin/systemctl reboot ||
+        warn 'Update succeeded, but automatic reboot could not be scheduled. Reboot manually.'
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

@@ -59,7 +59,7 @@ def main(args):
         return 2 if action != "reset" else 0
 
     before = btc_parameter(interface)
-    if before not in (DEFAULT, TARGET):
+    if action != "reset" and before not in (DEFAULT, TARGET):
         raise RuntimeError(f"Unexpected btc_params[51]={before:#x}, expected {DEFAULT:#x} or {TARGET:#x}")
     if action == "check":
         print(f"vanpi-wifi-bt-coexistence: btc_params[51]={before:#x}")

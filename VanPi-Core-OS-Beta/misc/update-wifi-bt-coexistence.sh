@@ -92,10 +92,11 @@ fi
 if systemctl is-active --quiet "$service"; then
     systemctl stop "$service"
 fi
-install -o root -g root -m 0755 "$hook" "$destination"
-install -o root -g root -m 0644 "$source_dir/$service" "/etc/systemd/system/$service"
+install -D -o root -g root -m 0755 "$hook" "$destination"
+install -D -o root -g root -m 0644 "$source_dir/$service" "/etc/systemd/system/$service"
 systemctl daemon-reload
 rm -f -- "$old_hook"
+"$destination" wlan0 reset
 if "$destination" wlan0 check; then
     "$destination" wlan0 reset
 else

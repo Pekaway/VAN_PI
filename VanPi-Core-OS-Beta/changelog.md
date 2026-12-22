@@ -1,6 +1,6 @@
 # VAN PI OS 2.1.3 – Changelog
 
-Stand 3. Dezember 2026. Referenzsystem ist ein Raspberry Pi 5.
+Stand 3. Dezember 2026. Referenzsystem ist der Pi 5 unter `192.168.1.50`.
 
 ## Autoterm-Heizung
 
@@ -12,6 +12,8 @@ Stand 3. Dezember 2026. Referenzsystem ist ein Raspberry Pi 5.
 - Wenn Boiler Control den Heizstart sperrt, meldet Autoterm die Ursache in der Anzeige.
 
 ## Bluetooth und Sensoren
+
+- Registrierte GoveeLife-Sensoren liefern Temperatur, Feuchte und Batteriestand über den zentralen BLE-Scan.
 
 - Ein zentraler BLE-Scan erfasst die Funkpakete von RuuviTag, Mopeka, Victron BLE, GOK Senso4s und Liontron EKOcast und liefert sie per MQTT an Node-RED. Geräte mit aktiver BLE-Verbindung behalten passende Reader.
 - Unter **Bluetooth → Bluetooth-Geräte** lassen sich unterstützte Geräte aus demselben Scan finden, benennen, hinzufügen und entfernen. Geräte mit aktiver BLE-Verbindung sind gekennzeichnet. Die Liste zeigt Signalstärke und letzten Empfang. Bei Victron BLE lässt sich der Schlüssel beim Hinzufügen oder später hinterlegen.
@@ -39,6 +41,7 @@ Stand 3. Dezember 2026. Referenzsystem ist ein Raspberry Pi 5.
 - Nach einem Systemneustart werden die gespeicherten Dimmerwerte wiederhergestellt.
 - Die ADC-Auswertung für Core Pro und NTC-10-kΩ-Sensoren verwendet angepasste Stützwerte.
 - Für Pi 4 und Pi 5 ist WLAN-Firmware `7.45.265` festgelegt. Im Normalbetrieb gilt `0x190`. Node-RED aktiviert `0x1f0` beim Aufbau interner BLE-Verbindungen kurzzeitig. Ein Systemdienst stellt den Grundwert auch ohne Abschlussmeldung innerhalb von zwei Minuten wieder her.
+  - Der Updater installiert die geprüfte WLAN-Firmware aus dem Beta-Paket, wenn die passende Version auf dem Pi fehlt. Die Auswahl wird beim Neustart wirksam.
   - Beim Betrieb mit einem USB-BLE-Stick bleibt es bei `0x190`. Die Erkennung richtet sich nach dem Anschluss des tatsächlich verwendeten Controllers.
 
 ## Display und App

@@ -27,9 +27,15 @@ if sys.platform == "linux":
     from dbus_fast.aio import MessageBus
     from dbus_fast.errors import DBusError
 
+    try:
+        from ble_connection_priority import SERVICE, ble_connection_slot, internal_adapter
+    except ImportError:
+        ble_connection_slot = None
+
 DEVICE_ROOT = "pkw/tele/hw/ble/devices"
 REGISTERED_TOPIC = "pkw/tele/hw/ble/registered"
 DISCOVERY_REQUEST_TOPIC = "pkw/cmnd/hw/ble/discovery"
+GOVEE_TOPIC_ROOT = "pkw/tele/sw/temp/govee/"
 DEVICE_EXPIRY = 180
 DEVICE_REFRESH = 30
 DISCOVERY_INTERVAL = 120
@@ -37,6 +43,8 @@ DISCOVERY_START_DELAY = 5
 DISCOVERY_WINDOW = 8
 DISCOVERY_MIN_INTERVAL = 3
 PUBLISH_CHECK_INTERVAL = 0.5
+GOVEE_SCAN_INTERVAL = 10 * 60
+GOVEE_SCAN_WINDOW = 20
 BLUEZ = "org.bluez"
 BLUEZ_ADAPTER = "org.bluez.Adapter1"
 BLUEZ_LISTENER_PATTERN = "00:00:00:00:00:00"
@@ -64,6 +72,12 @@ class DiscoveredDevice:
     manufacturer_data: dict[int, bytes] = field(default_factory=dict)
     service_data_timestamps: dict[str, float] = field(default_factory=dict)
     manufacturer_data_timestamps: dict[int, float] = field(default_factory=dict)
+
+
+@dataclass
+class GoveeTiming:
+    next_scan: float
+    last_measurement: float = 0.0
 
 
 def iso_timestamp(seconds: float) -> str:
@@ -99,7 +113,7 @@ class BlueZDiscovery:
             bus.disconnect()
             raise
 
-    async def adapter(self) -> str:
+    async def adapter(self, require_pattern: bool = True) -> str:
         bus = await self.connect()
         try:
             objects, = await self.call(bus, "GetManagedObjects", path="/",
@@ -108,9 +122,10 @@ class BlueZDiscovery:
                 properties = interfaces.get(BLUEZ_ADAPTER)
                 if properties and properties["Powered"].value:
                     self.path = path
-                    filters, = await self.call(bus, "GetDiscoveryFilters")
-                    if "Pattern" not in filters:
-                        raise BlueZDiscoveryError("BlueZ does not support the Pattern discovery filter")
+                    if require_pattern:
+                        filters, = await self.call(bus, "GetDiscoveryFilters")
+                        if "Pattern" not in filters:
+                            raise BlueZDiscoveryError("BlueZ does not support the Pattern discovery filter")
                     return path.rsplit("/", 1)[1]
             raise BlueZDiscoveryError("No powered BlueZ adapter found")
         finally:
@@ -139,6 +154,61 @@ class BlueZDiscovery:
         self.sessions.clear()
 
 
+class BlueZManufacturerReports:
+    """Receive actual ManufacturerData changes for registered Govee devices."""
+
+    def __init__(self, adapter: str, receive) -> None:
+        self.adapter = adapter
+        self.receive = receive
+        self.bus = None
+        self.addresses: set[str] = set()
+
+    def on_signal(self, message) -> None:
+        if message.message_type != MessageType.SIGNAL or message.member != "PropertiesChanged":
+            return
+        address = message.path.rsplit("/dev_", 1)[-1].replace("_", ":")
+        if address not in self.addresses:
+            return
+        manufacturer = message.body[1].get("ManufacturerData")
+        if manufacturer is not None:
+            self.receive(address, {company: bytes(value.value) for company, value in manufacturer.value.items()})
+
+    async def sync(self, addresses: set[str]) -> None:
+        if addresses == self.addresses:
+            return
+        if not addresses:
+            self.close()
+            return
+        controller = BlueZDiscovery()
+        if self.bus is None:
+            self.bus = await controller.connect()
+            self.bus.add_message_handler(self.on_signal)
+
+        async def change_match(method, address):
+            path = f"/org/bluez/{self.adapter}/dev_{address.replace(':', '_')}"
+            rule = ("type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',"
+                    f"member='PropertiesChanged',path='{path}',arg0='org.bluez.Device1'")
+            reply = await asyncio.wait_for(self.bus.call(Message(
+                destination="org.freedesktop.DBus", path="/org/freedesktop/DBus", interface="org.freedesktop.DBus",
+                member=method, signature="s", body=[rule],
+            )), DBUS_TIMEOUT)
+            if reply.message_type == MessageType.ERROR:
+                raise BlueZDiscoveryError(f"{method}: {reply.error_name}")
+
+        for address in self.addresses - addresses:
+            await change_match("RemoveMatch", address)
+            self.addresses.remove(address)
+        for address in addresses - self.addresses:
+            await change_match("AddMatch", address)
+            self.addresses.add(address)
+
+    def close(self) -> None:
+        if self.bus is not None:
+            self.bus.disconnect()
+            self.bus = None
+        self.addresses.clear()
+
+
 class Publisher:
     def __init__(self) -> None:
         self.mqtt = mqtt.Client(
@@ -148,6 +218,9 @@ class Publisher:
         self.devices: dict[str, DiscoveredDevice] = {}
         self.registered: set[str] = set()
         self.battery_guards: set[str] = set()
+        self.govee: dict[str, GoveeTiming] = {}
+        self.govee_reports: BlueZManufacturerReports | None = None
+        self.govee_priority_after = 0.0
         self.last_discovery = float("-inf")
         self.next_discovery = time.monotonic() + DISCOVERY_START_DELAY
         self.discovery_requested = False
@@ -158,6 +231,10 @@ class Publisher:
 
     def mqtt_message(self, topic: str, payload: bytes, retained: bool) -> None:
         now = time.monotonic()
+        if topic.startswith(GOVEE_TOPIC_ROOT):
+            if not retained:
+                self.govee_measurement(topic, payload, now)
+            return
         if topic == DISCOVERY_REQUEST_TOPIC:
             if not retained:
                 self.discovery_requested = True
@@ -182,12 +259,50 @@ class Publisher:
             address.upper() for address in profiles.get(BATTERY_GUARD_PROFILE, {})
             if address.upper() in registered
         }
+        govee = {
+            address.upper(): self.govee.get(address.upper(), GoveeTiming(now + GOVEE_SCAN_INTERVAL))
+            for address in profiles.get("govee", {}) if address.upper() in registered
+        }
+        for address in govee.keys() - self.govee.keys():
+            device = self.devices.get(address)
+            if device is not None and self.govee_reports is not None:
+                device.manufacturer_data.clear()
+                device.manufacturer_data_timestamps.clear()
+        self.govee = govee
         for address in added:
             device = self.devices.get(address)
             if device and now - device.last_seen < DEVICE_EXPIRY:
                 device.pending = True
                 if self.mqtt.is_connected():
                     self.publish_device(address, device, now)
+
+    def govee_measurement(self, topic: str, payload: bytes, now: float) -> None:
+        try:
+            data = json.loads(payload)
+            address = data["mac"]
+            timing = self.govee.get(address)
+            if timing is None or topic != GOVEE_TOPIC_ROOT + address.replace(":", ""):
+                return
+            measured = datetime.fromisoformat(data["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            return
+        age = time.time() - measured
+        if measured <= timing.last_measurement or age < -5 or age >= 30 * 60:
+            return
+        timing.last_measurement = measured
+        timing.next_scan = now + max(0, GOVEE_SCAN_INTERVAL - age)
+
+    def govee_manufacturer(self, address: str, manufacturer: dict[int, bytes]) -> None:
+        if address not in self.govee or not manufacturer:
+            return
+        now = time.monotonic()
+        device = self.devices.setdefault(address, DiscoveredDevice(last_seen=now))
+        device.last_seen = now
+        device.received_at = time.time()
+        device.manufacturer_data.update(manufacturer)
+        device.manufacturer_data_timestamps.update(dict.fromkeys(manufacturer, device.received_at))
+        if manufacturer.keys() & {1, 0x8801, 0xec88}:
+            device.pending = True
 
     def advertisement(self, scanner_device: BLEDevice, data: AdvertisementData) -> None:
         address = scanner_device.address.strip().replace("-", ":").upper()
@@ -222,7 +337,8 @@ class Publisher:
             if device.service_data.get(uuid) != value:
                 device.service_data[uuid] = value
                 device.pending = True
-        for company, value in data.manufacturer_data.items():
+        manufacturer = {} if address in self.govee and self.govee_reports is not None else data.manufacturer_data
+        for company, value in manufacturer.items():
             device.manufacturer_data_timestamps[company] = received_at
             if device.manufacturer_data.get(company) != value:
                 device.manufacturer_data[company] = value
@@ -327,15 +443,63 @@ class Publisher:
         patterns = self.registered | {""} if self.discovery_window is not None else self.registered
         await controller.sync(patterns)
 
-    async def publish_loop(self, stop_event: asyncio.Event, controller: BlueZDiscovery | None = None) -> None:
-        while not stop_event.is_set():
-            now = time.monotonic()
-            self.publish_due(now)
-            await self.update_discovery(now, controller)
-            try:
-                await asyncio.wait_for(stop_event.wait(), PUBLISH_CHECK_INTERVAL)
-            except asyncio.TimeoutError:
-                pass
+    async def govee_scan_window(self, stop_event: asyncio.Event, adapter: str) -> None:
+        now = time.monotonic()
+        due = {mac: timing for mac, timing in self.govee.items() if timing.next_scan <= now}
+        if not due:
+            return
+        try:
+            async with ble_connection_slot(min(due), stop_event, adapter):
+                started = time.monotonic()
+                self.govee_priority_after = started + GOVEE_SCAN_INTERVAL
+                deadline = started + GOVEE_SCAN_WINDOW
+                while (not stop_event.is_set() and time.monotonic() < deadline
+                       and any(self.govee.get(mac) is timing and timing.next_scan <= now for mac, timing in due.items())):
+                    await asyncio.sleep(PUBLISH_CHECK_INTERVAL)
+        except OSError as error:
+            LOG.warning("Govee active-scan priority unavailable: %s", error)
+            self.govee_priority_after = time.monotonic() + GOVEE_SCAN_INTERVAL
+
+    async def publish_loop(
+        self, stop_event: asyncio.Event, controller: BlueZDiscovery | None = None, adapter: str | None = None
+    ) -> None:
+        govee_priority = False
+        if sys.platform == "linux":
+            if adapter is None:
+                adapter = await BlueZDiscovery().adapter(require_pattern=False)
+            self.govee_reports = BlueZManufacturerReports(adapter, self.govee_manufacturer)
+            govee_priority = ble_connection_slot is not None and SERVICE.is_file() and internal_adapter(adapter)
+        govee_scan = None
+        next_report_retry = 0.0
+        try:
+            while not stop_event.is_set():
+                now = time.monotonic()
+                if self.govee_reports is not None and now >= next_report_retry:
+                    try:
+                        await self.govee_reports.sync(set(self.govee))
+                    except (BlueZDiscoveryError, DBusError, OSError, asyncio.TimeoutError) as error:
+                        LOG.warning("Govee manufacturer reports unavailable: %s", error)
+                        self.govee_reports.close()
+                        next_report_retry = now + DEVICE_REFRESH
+                self.publish_due(now)
+                await self.update_discovery(now, controller)
+                if (govee_priority and now >= self.govee_priority_after and self.mqtt.is_connected()
+                        and any(timing.next_scan <= now for timing in self.govee.values())):
+                    if govee_scan is None or govee_scan.done():
+                        if govee_scan is not None:
+                            govee_scan.result()
+                        govee_scan = asyncio.create_task(self.govee_scan_window(stop_event, adapter))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), PUBLISH_CHECK_INTERVAL)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if govee_scan is not None:
+                govee_scan.cancel()
+                await asyncio.gather(govee_scan, return_exceptions=True)
+            if self.govee_reports is not None:
+                self.govee_reports.close()
+                self.govee_reports = None
 
     async def scan_filtered(self, stop_event: asyncio.Event) -> None:
         controller = BlueZDiscovery()
@@ -348,7 +512,7 @@ class Publisher:
                 "adapter": adapter, "filters": {"DuplicateData": True, "Pattern": BLUEZ_LISTENER_PATTERN},
             }):
                 LOG.info("BlueZ address filters active on %s", adapter)
-                await self.publish_loop(stop_event, controller)
+                await self.publish_loop(stop_event, controller, adapter)
         finally:
             controller.close()
             self.discovery_window = None
@@ -361,7 +525,7 @@ class Publisher:
             if reason_code.is_failure:
                 return
             loop.call_soon_threadsafe(lambda: self.registered.clear())
-            client.subscribe([(REGISTERED_TOPIC, 1), (DISCOVERY_REQUEST_TOPIC, 1)])
+            client.subscribe([(REGISTERED_TOPIC, 1), (DISCOVERY_REQUEST_TOPIC, 1), (GOVEE_TOPIC_ROOT + "+", 0)])
 
         def received(_client, _userdata, message) -> None:
             loop.call_soon_threadsafe(self.mqtt_message, message.topic, message.payload, message.retain)
